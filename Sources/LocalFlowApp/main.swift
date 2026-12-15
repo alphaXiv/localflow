@@ -1,0 +1,3 @@
+import LocalFlow
+
+LocalFlow.run()

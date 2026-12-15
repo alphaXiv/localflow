@@ -1,0 +1,416 @@
+import AppKit
+import XCTest
+@testable import LocalFlow
+
+final class DictationTests: XCTestCase {
+    func testMissingMicrophoneDoesNotFallBackToAnotherInput() async {
+        let stopped = expectation(description: "Missing input rejected without recording")
+        let mic = Microphone { mic, event in
+            guard case .unavailable = event else {
+                XCTFail("Unexpected capture on a missing input")
+                mic.stop()
+                return
+            }
+            mic.stop { samples in
+                XCTAssertTrue(samples.isEmpty)
+                stopped.fulfill()
+            }
+        }
+
+        mic.start(uid: UUID().uuidString)
+        await fulfillment(of: [stopped], timeout: 5)
+    }
+
+    @MainActor
+    func testDictationShortcutHandlesBothF5ModesAndPassesThroughCommandF5() async throws {
+        let listener = ShortcutListener()
+        listener.toggle = .dictation
+        var actions: [ShortcutGesture.Action] = []
+        listener.onAction = { actions.append($0) }
+
+        for code: CGKeyCode in [176, 96] {
+            let event = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true))
+            event.flags = .maskCommand
+            XCTAssertFalse(listener.receive(event, type: .keyDown))
+            event.flags = []
+            XCTAssertFalse(listener.receive(event, type: .keyUp))
+
+            XCTAssertTrue(listener.receive(event, type: .keyDown))
+            event.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
+            XCTAssertTrue(listener.receive(event, type: .keyDown))
+            XCTAssertTrue(listener.receive(event, type: .keyUp))
+        }
+        await Task.yield()
+        XCTAssertEqual(actions, [.toggle, .toggle])
+    }
+
+    @MainActor
+    func testBoundFnPassesThroughNavigationAndStopsFilteringAfterRebinding() async throws {
+        let listener = ShortcutListener()
+        var actions: [ShortcutGesture.Action] = []
+        listener.onAction = { actions.append($0) }
+        let fn = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 63, keyDown: true))
+        let arrow = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 126, keyDown: true))
+        fn.flags = .maskSecondaryFn
+        XCTAssertTrue(listener.receive(fn, type: .flagsChanged))
+        XCTAssertFalse(listener.receive(arrow, type: .keyDown))
+        fn.flags = []
+        XCTAssertTrue(listener.receive(fn, type: .flagsChanged))
+
+        fn.flags = .maskSecondaryFn
+        XCTAssertTrue(listener.receive(fn, type: .flagsChanged))
+        fn.flags = []
+        XCTAssertTrue(listener.receive(fn, type: .flagsChanged))
+        listener.toggle = .dictation
+        fn.flags = .maskSecondaryFn
+        XCTAssertFalse(listener.receive(fn, type: .flagsChanged))
+        fn.flags = []
+        XCTAssertFalse(listener.receive(fn, type: .flagsChanged))
+        await Task.yield()
+        XCTAssertEqual(actions, [.toggle])
+    }
+
+    func testOnlyUnmodifiedTapsToggle() {
+        var gesture = ShortcutGesture()
+        func change(_ key: Int, _ down: Bool) -> ShortcutGesture.Action? {
+            gesture.change(key: key, down: down, toggle: .fn, hold: .rightCommand)
+        }
+
+        XCTAssertNil(change(63, true))
+        XCTAssertEqual(change(63, false), .toggle)
+        XCTAssertNil(change(63, true))
+        XCTAssertNil(change(126, true))
+        XCTAssertNil(change(63, false))
+        XCTAssertEqual(change(54, true), .waitForHold)
+        XCTAssertNil(change(8, true))
+        XCTAssertNil(gesture.held())
+        XCTAssertNil(change(54, false))
+    }
+
+    func testModifierClickDoesNotTriggerHandsFreeOrCancelAnotherRecording() {
+        var gesture = ShortcutGesture()
+        func press(_ key: Int) -> ShortcutGesture.Action? {
+            gesture.change(key: key, down: true, toggle: .leftCommand, hold: .rightOption)
+        }
+
+        XCTAssertNil(press(55))
+        XCTAssertNil(press(1000))
+        XCTAssertNil(gesture.change(key: 55, down: false, toggle: .leftCommand, hold: .rightOption))
+        XCTAssertEqual(press(61), .waitForHold)
+        XCTAssertEqual(gesture.held(), .beginHold)
+        XCTAssertEqual(press(8), .cancelHold)
+    }
+
+    @MainActor
+    func testClickToChooseDestinationDuringPushToTalk() async throws {
+        let listener = ShortcutListener()
+        let began = expectation(description: "Push to talk began")
+        let ended = expectation(description: "Recording completed")
+        var actions: [ShortcutGesture.Action] = []
+        listener.onAction = { action in
+            actions.append(action)
+            if action == .beginHold { began.fulfill() } else { ended.fulfill() }
+        }
+
+        let option = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 61, keyDown: true))
+        option.flags = [.maskAlternate, Trigger.rightOption.flag]
+        XCTAssertFalse(listener.receive(option, type: .flagsChanged))
+        await fulfillment(of: [began], timeout: 2)
+
+        let click = try XCTUnwrap(CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown,
+                                         mouseCursorPosition: .zero, mouseButton: .left))
+        XCTAssertFalse(listener.receive(click, type: .leftMouseDown))
+        option.flags = []
+        XCTAssertFalse(listener.receive(option, type: .flagsChanged))
+        await fulfillment(of: [ended], timeout: 2)
+        XCTAssertEqual(actions, [.beginHold, .endHold])
+    }
+
+    func testMouseHoldEndsOnReleaseAndEscapeCancels() {
+        var gesture = ShortcutGesture()
+        func change(_ key: Int, _ down: Bool) -> ShortcutGesture.Action? {
+            gesture.change(key: key, down: down, toggle: .fn, hold: .mouse5)
+        }
+
+        XCTAssertEqual(change(1004, true), .waitForHold)
+        XCTAssertEqual(gesture.held(), .beginHold)
+        XCTAssertEqual(change(1004, false), .endHold)
+        XCTAssertEqual(change(1004, true), .waitForHold)
+        XCTAssertEqual(gesture.held(), .beginHold)
+        XCTAssertEqual(change(53, true), .cancel)
+        XCTAssertNil(change(1004, false))
+    }
+
+    @MainActor
+    func testWebEditorRequiresTheFrontWindowWhenAppFocusIsMissing() {
+        let pid = getpid()
+        let app = AXUIElementCreateApplication(pid)
+        let system = AXUIElementCreateSystemWide()
+        let editor = AXUIElementCreateApplication(getppid())
+        let window = AXUIElementCreateApplication(123456)
+        var activeWindow = window
+
+        func resolve() -> Destination? {
+            Destination.resolve(pid: pid) { key, element in
+                switch (key, element) {
+                case (kAXFocusedUIElementAttribute, system): return editor
+                case (kAXFocusedWindowAttribute, app): return activeWindow
+                case (kAXWindowAttribute, editor): return window
+                case (kAXRoleAttribute, editor): return kAXTextAreaRole as CFString
+                default: return nil
+                }
+            }
+        }
+
+        XCTAssertEqual(resolve()?.secure, false)
+        activeWindow = AXUIElementCreateApplication(123457)
+        XCTAssertNil(resolve())
+    }
+
+    @MainActor
+    func testFocusInsideWebEditorUsesItsEditableAncestor() {
+        let app = AXUIElementCreateApplication(getpid())
+        let child = AXUIElementCreateApplication(123456)
+        let editor = AXUIElementCreateApplication(123457)
+        let target = Destination.resolve(pid: getpid()) { key, element in
+            switch (key, element) {
+            case (kAXFocusedUIElementAttribute, app): return child
+            case (kAXRoleAttribute, child): return kAXStaticTextRole as CFString
+            case ("AXEditableAncestor", child): return editor
+            case (kAXRoleAttribute, editor): return kAXTextAreaRole as CFString
+            default: return nil
+            }
+        }
+        XCTAssertEqual(target?.secure, false)
+    }
+
+    @MainActor
+    func testSecureFieldTakesPrecedenceOverSystemFallback() {
+        let app = AXUIElementCreateApplication(getpid())
+        let password = AXUIElementCreateApplication(getppid())
+        let target = Destination.resolve(pid: getpid()) { key, element in
+            switch (key, element) {
+            case (kAXFocusedUIElementAttribute, app): return password
+            case (kAXSubroleAttribute, password): return kAXSecureTextFieldSubrole as CFString
+            case (kAXFocusedUIElementAttribute, _): XCTFail("Looked past a secure field")
+            default: break
+            }
+            return nil
+        }
+        XCTAssertEqual(target?.secure, true)
+    }
+
+    @MainActor
+    func testLiveRevisionAndCancellationPreserveSurroundingText() {
+        _ = NSApplication.shared
+        let editor = DraftTextView()
+        editor.string = "Before  after"
+        editor.setSelectedRange(NSRange(location: 7, length: 0))
+        let draft = LiveDraft(field: editor, start: 7, originalCount: editor.accessibilityNumberOfCharacters())
+
+        XCTAssertTrue(draft.update("café 👩🏽‍💻"))
+        XCTAssertTrue(draft.update("café 👩🏽‍💻 tomorrow"))
+        XCTAssertTrue(draft.update("café 👩🏽‍💻 today."))
+        XCTAssertEqual(editor.string, "Before café 👩🏽‍💻 today. after")
+        XCTAssertEqual(editor.lastReplacement, "day.")
+        XCTAssertTrue(draft.update("café 👩🏽‍💻 today."))
+        XCTAssertTrue(draft.update(""))
+        XCTAssertEqual(editor.string, "Before  after")
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 7, length: 0))
+    }
+
+    @MainActor
+    func testSameLengthManualEditStopsRevisionsAndSurvivesCancellation() {
+        _ = NSApplication.shared
+        let editor = DraftTextView()
+        let draft = LiveDraft(field: editor, start: 0, originalCount: 0)
+        XCTAssertTrue(draft.update("meet soon"))
+        editor.setSelectedRange(NSRange(location: 5, length: 4))
+        editor.setAccessibilitySelectedText("here")
+        XCTAssertFalse(draft.update("meet tomorrow"))
+        XCTAssertFalse(draft.update(""))
+        XCTAssertEqual(editor.string, "meet here")
+    }
+
+    @MainActor
+    func testRollingWindowKeepsVisibleWordsUntilTheContinuationArrives() {
+        _ = NSApplication.shared
+        let editor = DraftTextView()
+        let draft = LiveDraft(field: editor, start: 0, originalCount: 0)
+        var preview = RollingPreview()
+        func show(_ words: String, consumed: Int = 0, partial: Bool = false) {
+            if let next = preview.append(words, consumed: consumed, partial: partial) {
+                draft.update(next)
+            }
+        }
+        show("meet me on")
+        show("meet", partial: true)
+        XCTAssertEqual(editor.string, "meet me on")
+        show("meet me", consumed: 93_200)
+        show("")
+        XCTAssertEqual(editor.string, "meet me on")
+        show("on Friday")
+        XCTAssertEqual(editor.string, "meet me on Friday")
+        XCTAssertTrue(draft.update("Meet me on Friday."))
+        XCTAssertEqual(editor.string, "Meet me on Friday.")
+    }
+
+    @MainActor
+    func testMovingCursorStopsWritingEvenAfterItReturns() {
+        _ = NSApplication.shared
+        let editor = DraftTextView()
+        let draft = LiveDraft(field: editor, start: 0, originalCount: 0)
+        XCTAssertTrue(draft.update("hello"))
+        editor.setSelectedRange(NSRange(location: 2, length: 0))
+        XCTAssertFalse(draft.update("hello there"))
+        editor.setSelectedRange(NSRange(location: 5, length: 0))
+        XCTAssertFalse(draft.update("hello again"))
+        XCTAssertEqual(editor.string, "hello")
+    }
+
+    @MainActor
+    func testFocusLostDuringCorrectionDoesNotReplaceSelection() {
+        _ = NSApplication.shared
+        let editor = DraftTextView()
+        let draft = LiveDraft(field: editor, start: 0, originalCount: 0)
+        XCTAssertTrue(draft.update("blue"))
+        editor.loseFocusOnSelect = true
+        XCTAssertFalse(draft.update("green"))
+        XCTAssertEqual(editor.string, "blue")
+    }
+
+    @MainActor
+    func testEditorReceivesDictationOnceAndClipboardIsRestored() async {
+        _ = NSApplication.shared
+        let editor = NSTextView()
+        editor.string = "Before  after"
+        editor.setSelectedRange(NSRange(location: 7, length: 0))
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        board.setString("Original", forType: .string)
+
+        let inserted = await withTemporaryPaste("the café", on: board) {
+            editor.readSelection(from: board, type: .string)
+        }
+        XCTAssertTrue(inserted)
+        XCTAssertEqual(editor.string, "Before the café after")
+        XCTAssertEqual(board.string(forType: .string), "Original")
+    }
+
+    @MainActor
+    func testPasteRestoresEveryClipboardTypeOnFailure() async {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        board.setString("Before", forType: .string)
+        board.setData(Data([1, 2, 3]), forType: .rtf)
+        let inserted = await withTemporaryPaste("Dictation", on: board) {
+            XCTAssertEqual(board.string(forType: .string), "Dictation")
+            return false
+        }
+
+        XCTAssertFalse(inserted)
+        XCTAssertEqual(board.string(forType: .string), "Before")
+        XCTAssertEqual(board.data(forType: .rtf), Data([1, 2, 3]))
+    }
+
+    @MainActor
+    func testConcurrentCopyWinsOverPasteRestoration() async {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        board.setString("Before", forType: .string)
+        let inserted = await withTemporaryPaste("Dictation", on: board) {
+            board.clearContents()
+            board.setString("New copy", forType: .string)
+            return true
+        }
+
+        XCTAssertTrue(inserted)
+        XCTAssertEqual(board.string(forType: .string), "New copy")
+    }
+
+    @MainActor
+    func testPackagedRecognizer() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let path = environment["LOCALFLOW_TEST_APP"], let audio = environment["LOCALFLOW_TEST_AUDIO"] else {
+            throw XCTSkip("Provide a built app and a spoken 16 kHz mono Float32 PCM clip.")
+        }
+        let contents = URL(fileURLWithPath: path).appending(path: "Contents")
+        let data = try Data(contentsOf: URL(fileURLWithPath: audio))
+        let samples = data.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+        let models = try await Models.prepare(contents: contents) { _ in }
+        let engine = Recognizer(contents: contents, models: models)
+        try await engine.start()
+
+        let field = DraftTextView()
+        let draft = LiveDraft(field: field, start: 0, originalCount: 0)
+        var rolling = RollingPreview()
+        let opening = try await engine.transcribe(Array(samples.prefix(samples.count * 2 / 3)), pass: .first)
+        if let next = rolling.append(opening.text, consumed: opening.consumed) { draft.update(next) }
+        let preview = try await engine.transcribe(Array(samples.dropFirst(rolling.offset)), pass: .continuation) { words in
+            if let next = rolling.append(words, partial: true) { draft.update(next) }
+        }
+        if let next = rolling.append(preview.text, consumed: preview.consumed) { draft.update(next) }
+        XCTAssertFalse(field.string.isEmpty)
+        let text = try await rolling.finish(samples, using: engine)
+        XCTAssertFalse(text.isEmpty)
+        XCTAssertTrue(draft.update(text))
+        XCTAssertEqual(field.string, text)
+        if let expected = environment["LOCALFLOW_TEST_TEXT"] {
+            XCTAssertEqual(text, expected)
+        }
+
+        let firstPhrase = samples + [Float](repeating: 0, count: 2 * 16_000)
+        var utterance = RollingPreview()
+        var partials = [String]()
+        let first = try await engine.transcribe(firstPhrase, pass: .first) { words in
+            partials.append(words)
+        }
+        XCTAssertFalse(partials.isEmpty)
+        XCTAssertGreaterThan(first.consumed, 0)
+        XCTAssertFalse(first.text.isEmpty)
+        _ = utterance.append(first.text, consumed: first.consumed)
+        let joined = try await utterance.finish(firstPhrase + samples, using: engine)
+        XCTAssertEqual(joined, first.text + " " + text)
+
+        let shorter = Array(samples.dropFirst(samples.count / 3))
+        let withoutDraft = try await engine.transcribe(shorter)
+        _ = try await engine.transcribe(samples, pass: .first)
+        await engine.interruptDraft()
+        let withStaleDraft = try await engine.transcribe(shorter)
+        XCTAssertEqual(withStaleDraft.text, withoutDraft.text)
+
+        let silentDraft = try await engine.transcribe([Float](repeating: 0, count: 16_000), pass: .first)
+        XCTAssertEqual(silentDraft.text, "")
+        await engine.interruptDraft(discard: true)
+
+        let silence = try await engine.transcribe([Float](repeating: 0, count: 31 * 16000)).text
+        XCTAssertEqual(silence, "")
+        let repeated = try await engine.transcribe(samples).text
+        XCTAssertEqual(repeated, text)
+        await engine.stop()
+    }
+}
+
+@MainActor
+private final class DraftTextView: NSTextView, DraftField {
+    var lastReplacement = ""
+    var loseFocusOnSelect = false
+
+    func snapshot(in range: NSRange) -> (count: Int, selection: NSRange, text: String)? {
+        let selection = accessibilitySelectedTextRange()
+        guard !(loseFocusOnSelect && selection.length > 0),
+              let text = accessibilityString(for: range) else { return nil }
+        return (accessibilityNumberOfCharacters(), selection, text)
+    }
+
+    func select(_ range: NSRange) -> Bool {
+        setAccessibilitySelectedTextRange(range)
+        return true
+    }
+
+    func replaceSelection(with text: String) -> Bool {
+        lastReplacement = text
+        setAccessibilitySelectedText(text)
+        return true
+    }
+}
