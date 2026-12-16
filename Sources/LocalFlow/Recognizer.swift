@@ -1,7 +1,7 @@
 import Foundation
 
 actor Recognizer {
-    typealias Partial = @MainActor @Sendable (String) -> Void
+    typealias Partial = @MainActor @Sendable (String) async -> Void
 
     private let process = Process()
     private let input = Pipe()

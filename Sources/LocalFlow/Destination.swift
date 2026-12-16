@@ -7,8 +7,12 @@ struct Destination: DraftField {
     private let field: AXUIElement
     private let pid: pid_t
     private let selection: CFRange?
-    private let characterCount: Int?
-    let secure: Bool
+    let characterCount: Int?
+    private let selectedText: String?
+    private enum Input { case selection, typing, terminal, protected }
+    private let input: Input
+
+    var secure: Bool { input == .protected }
 
     private static func read(_ name: String, in element: AXUIElement) -> CFTypeRef? {
         var result: CFTypeRef?
@@ -19,8 +23,14 @@ struct Destination: DraftField {
     private static func selectedRange(_ value: CFTypeRef?) -> CFRange? {
         guard let value, CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
         var range = CFRange()
-        guard AXValueGetValue(value as! AXValue, .cfRange, &range) else { return nil }
+        guard AXValueGetValue(value as! AXValue, .cfRange, &range), range.location >= 0,
+              range.length >= 0, range.location < NSNotFound - range.length else { return nil }
         return range
+    }
+
+    private static func writable(_ name: String, in field: AXUIElement) -> Bool {
+        var result = DarwinBoolean(false)
+        return AXUIElementIsAttributeSettable(field, name as CFString, &result) == .success && result.boolValue
     }
 
     static func focused() -> Destination? {
@@ -28,41 +38,95 @@ struct Destination: DraftField {
               let owner = NSWorkspace.shared.frontmostApplication,
               owner.processIdentifier != getpid() else { return nil }
         let pid = owner.processIdentifier
-        let destination = resolve(pid: pid, read: read)
+        let destination = resolve(pid: pid, bundleID: owner.bundleIdentifier, canSet: writable, read: read)
         guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return nil }
         return destination
     }
 
-    static func resolve(pid: pid_t, read: (String, AXUIElement) -> CFTypeRef?) -> Destination? {
+    static func resolve(pid: pid_t, bundleID: String? = nil, canSet: (String, AXUIElement) -> Bool,
+                        read: (String, AXUIElement) -> CFTypeRef?) -> Destination? {
         func element(_ name: String, in parent: AXUIElement) -> AXUIElement? {
             guard let ref = read(name, parent), CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }
             return (ref as! AXUIElement)
         }
 
-        @MainActor func destination(_ field: AXUIElement) -> Destination? {
-            AXUIElementSetMessagingTimeout(field, 0.2)
-            let secure = read(kAXSubroleAttribute, field) as? String == kAXSecureTextFieldSubrole
-                || read("AXProtectedContent", field) as? Bool == true
-            let role = read(kAXRoleAttribute, field) as? String
-            let selection = selectedRange(read(kAXSelectedTextRangeAttribute, field))
-            let textRole = role == kAXTextFieldRole || role == kAXTextAreaRole || role == kAXComboBoxRole
-            let selectable = selection != nil && role != "AXWebArea" && role != kAXStaticTextRole
-            guard secure || textRole || selectable else { return nil }
-
-            let count = secure ? nil : read(kAXNumberOfCharactersAttribute, field) as? Int
-            return Destination(field: field, pid: pid, selection: selection, characterCount: count, secure: secure)
-        }
-
         @MainActor func editor(for focus: AXUIElement) -> Destination? {
-            if let direct = destination(focus) { return direct }
-            guard let parent = element("AXEditableAncestor", in: focus), !CFEqual(parent, focus) else { return nil }
-            return destination(parent)
+            var field = focus
+            for _ in 0..<8 {
+                AXUIElementSetMessagingTimeout(field, 0.2)
+                if read(kAXSubroleAttribute, field) as? String == kAXSecureTextFieldSubrole
+                    || read("AXProtectedContent", field) as? Bool == true {
+                    return Destination(field: field, pid: pid, selection: nil, characterCount: nil,
+                                       selectedText: nil, input: .protected)
+                }
+                guard read(kAXEnabledAttribute, field) as? Bool != false,
+                      read("AXReadOnly", field) as? Bool != true else { return nil }
+
+                let role = read(kAXRoleAttribute, field) as? String
+                if role == "AXWebArea" || role == kAXWindowRole || role == kAXApplicationRole { return nil }
+                let standard = role == kAXTextFieldRole || role == kAXTextAreaRole || role == kAXComboBoxRole
+                if !standard, CFEqual(field, focus),
+                   let parent = element("AXEditableAncestor", in: field) ?? element("AXHighestEditableAncestor", in: field),
+                   !CFEqual(parent, field) {
+                    field = parent
+                    continue
+                }
+
+                var range = selectedRange(read(kAXSelectedTextRangeAttribute, field))
+                if role == kAXTextAreaRole, bundleID == "com.mitchellh.ghostty",
+                   read(kAXHelpAttribute, field) as? String == "Terminal content area" {
+                    guard read(kAXFocusedAttribute, field) as? Bool == true, range?.length == 0 else { return nil }
+                    return Destination(field: field, pid: pid, selection: range,
+                                       characterCount: read(kAXNumberOfCharactersAttribute, field) as? Int,
+                                       selectedText: nil, input: .terminal)
+                }
+
+                let editable = read("AXEditable", field) as? Bool
+                let replace = canSet(kAXSelectedTextAttribute, field)
+                if standard || (role != kAXStaticTextRole && range != nil && (editable == true || replace)) {
+                    var names: CFArray?
+                    AXUIElementCopyAttributeNames(field, &names)
+                    let web = (names as? [String])?.contains("AXEditableAncestor") == true
+                    guard editable != false, (replace && !web) || editable == true || canSet(kAXValueAttribute, field)
+                    else { return nil }
+
+                    var count = read(kAXNumberOfCharactersAttribute, field) as? Int
+                    if count == nil {
+                        count = (read(kAXValueAttribute, field) as? String)?.utf16.count
+                    }
+                    // An empty AccessKit editor can omit its selection until the first input event.
+                    if range == nil, count == 0, read(kAXFocusedAttribute, field) as? Bool == true,
+                       canSet(kAXSelectedTextRangeAttribute, field) {
+                        range = CFRange(location: 0, length: 0)
+                    }
+
+                    // CodeMirror's empty line exposes a newline, sometimes preceded by the placeholder.
+                    if range?.location == 0, range?.length == 0, let n = count, (1...1024).contains(n),
+                       let value = read(kAXValueAttribute, field) as? String, value.hasSuffix("\n") {
+                        let prompt = String(value.dropLast())
+                        if (web && prompt.isEmpty) || (!prompt.isEmpty &&
+                            (prompt == read(kAXPlaceholderValueAttribute, field) as? String ||
+                             prompt == read(kAXDescriptionAttribute, field) as? String)) {
+                            count = 0
+                        }
+                    }
+                    var selected: String?
+                    if let range, range.length > 0 {
+                        let span = NSRange(location: range.location, length: range.length)
+                        selected = read(kAXSelectedTextAttribute, field) as? String
+                            ?? string(in: span, of: field, count: count)
+                    }
+                    return Destination(field: field, pid: pid, selection: range, characterCount: count,
+                                       selectedText: selected, input: web || !replace ? .typing : .selection)
+                }
+                guard let parent = element(kAXParentAttribute, in: field), !CFEqual(parent, field) else { return nil }
+                field = parent
+            }
+            return nil
         }
 
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.2)
-
-        // Electron can withhold its focused editor until a client requests accessibility.
         let manual = "AXManualAccessibility"
         if read(manual, app) as? Bool == false {
             AXUIElementSetAttributeValue(app, manual as CFString, kCFBooleanTrue)
@@ -72,54 +136,106 @@ struct Destination: DraftField {
             return direct
         }
 
-        // A web editor can belong to a separate content process. Its window must still be the active one.
-        let system = AXUIElementCreateSystemWide()
-        guard let active = element(kAXFocusedWindowAttribute, in: app),
-              let field = element(kAXFocusedUIElementAttribute, in: system),
-              let window = element(kAXWindowAttribute, in: field),
-              CFEqual(window, active), read(kAXFocusedAttribute, field) as? Bool != false else { return nil }
-        return editor(for: field)
+        // Web content can belong to another process. Only accept a focus tied to the front window.
+        guard let window = element(kAXFocusedWindowAttribute, in: app) else { return nil }
+        for root in [AXUIElementCreateSystemWide(), window] {
+            guard let field = element(kAXFocusedUIElementAttribute, in: root),
+                  let owner = element(kAXWindowAttribute, in: field), CFEqual(owner, window),
+                  read(kAXFocusedAttribute, field) as? Bool != false else { continue }
+            if let resolved = editor(for: field) { return resolved }
+        }
+        return nil
     }
 
-    enum Delivery { case inserted, changed, unconfirmed }
+    enum Delivery { case inserted, posted, changed, unconfirmed }
+
+    private func refocused() -> Destination? {
+        guard !secure, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+              let current = Self.focused(), current.pid == pid, current.input == input,
+              CFEqual(current.field, field) else { return nil }
+        return current
+    }
 
     private var stillFocused: Bool {
-        guard !secure, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-              let current = Self.focused(), !current.secure, current.pid == pid,
-              CFEqual(current.field, field), current.characterCount == characterCount else { return false }
+        guard let current = refocused(), current.characterCount == characterCount else { return false }
         if let selection {
-            return current.selection?.location == selection.location && current.selection?.length == selection.length
+            guard current.selection?.location == selection.location,
+                  current.selection?.length == selection.length else { return false }
+            if selection.length == 0 { return true }
+            guard let selectedText, let actual = current.selectedText, selectedText.utf16.count == selection.length else {
+                return false
+            }
+            return selectedText.utf16.elementsEqual(actual.utf16)
         }
         return current.selection == nil && characterCount == 0
     }
 
+    var trailingCaret: NSRect? {
+        guard !secure, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+              let primary = NSScreen.screens.first else { return nil }
+
+        let attributes = [kAXFocusedAttribute, kAXSelectedTextRangeAttribute, kAXNumberOfCharactersAttribute]
+        var values: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(field, attributes as CFArray, [], &values) == .success,
+              let fields = values as? [AnyObject], fields.count == attributes.count, fields[0] as? Bool == true,
+              let selection = Self.selectedRange(fields[1]), selection.length == 0,
+              selection.location == fields[2] as? Int else { return nil }
+
+        // TextKit can report an empty range a full line above its insertion point.
+        let end = selection.location
+        var range = end > 0 ? CFRange(location: end - 1, length: 1) : selection
+        var value: CFTypeRef?
+        var rect = CGRect.zero
+        guard let parameter = AXValueCreate(.cfRange, &range),
+              AXUIElementCopyParameterizedAttributeValue(field, kAXBoundsForRangeParameterizedAttribute as CFString,
+                                                         parameter, &value) == .success,
+              let value, CFGetTypeID(value) == AXValueGetTypeID(),
+              AXValueGetValue(value as! AXValue, .cgRect, &rect), (4...160).contains(rect.height) else { return nil }
+
+        var top = CGPoint.zero
+        if end == 0, let origin = Self.read(kAXPositionAttribute, in: field),
+           CFGetTypeID(origin) == AXValueGetTypeID(), AXValueGetValue(origin as! AXValue, .cgPoint, &top),
+           rect.minY < top.y, rect.maxY >= top.y {
+            rect.origin.y += rect.height
+        }
+        rect.origin.y = primary.frame.maxY - rect.maxY
+        return rect
+    }
+
     func makeDraft() -> LiveDraft? {
-        guard !secure, let selection, selection.length == 0, selection.location >= 0,
-              let characterCount, selection.location <= characterCount else { return nil }
-        for name in [kAXSelectedTextRangeAttribute, kAXSelectedTextAttribute] {
-            var writable = DarwinBoolean(false)
-            guard AXUIElementIsAttributeSettable(field, name as CFString, &writable) == .success,
-                  writable.boolValue else { return nil }
+        guard !secure, input != .terminal, let selection, selection.length == 0,
+              let characterCount, selection.location <= characterCount,
+              Self.writable(kAXSelectedTextRangeAttribute, in: field),
+              input != .typing || CGPreflightPostEventAccess() else {
+            return nil
         }
         var names: CFArray?
-        guard AXUIElementCopyParameterizedAttributeNames(field, &names) == .success,
-              (names as? [String])?.contains(kAXStringForRangeParameterizedAttribute) == true else { return nil }
+        AXUIElementCopyParameterizedAttributeNames(field, &names)
+        if (names as? [String])?.contains(kAXStringForRangeParameterizedAttribute) != true {
+            guard Self.read(kAXValueAttribute, in: field) is String else { return nil }
+        }
         return LiveDraft(field: self, start: selection.location, originalCount: characterCount)
     }
 
-    func snapshot(in range: NSRange) -> (count: Int, selection: NSRange, text: String)? {
-        guard let current = Self.focused(), !current.secure, current.pid == pid, CFEqual(current.field, field),
-              let count = current.characterCount, let selection = current.selection else { return nil }
-        let selected = NSRange(location: selection.location, length: selection.length)
-        if range.length == 0 { return (count, selected, "") }
-
+    private static func string(in range: NSRange, of field: AXUIElement, count: Int?) -> String? {
+        if range.length == 0 { return "" }
+        guard let count, NSMaxRange(range) <= count else { return nil }
         var owned = CFRange(location: range.location, length: range.length)
         var value: CFTypeRef?
-        guard let parameter = AXValueCreate(.cfRange, &owned),
-              AXUIElementCopyParameterizedAttributeValue(field, kAXStringForRangeParameterizedAttribute as CFString,
-                                                         parameter, &value) == .success,
-              let actual = value as? String else { return nil }
-        return (count, selected, actual)
+        if let parameter = AXValueCreate(.cfRange, &owned),
+           AXUIElementCopyParameterizedAttributeValue(field, kAXStringForRangeParameterizedAttribute as CFString,
+                                                       parameter, &value) == .success,
+           let text = value as? String, text.utf16.count == range.length { return text }
+
+        guard let full = Self.read(kAXValueAttribute, in: field) as? NSString, full.length == count else { return nil }
+        return full.substring(with: range)
+    }
+
+    func snapshot(in range: NSRange) -> (count: Int?, selection: NSRange?, text: String?)? {
+        guard let current = refocused() else { return nil }
+        let selected = current.selection.map { NSRange(location: $0.location, length: $0.length) }
+        let text = Self.string(in: range, of: field, count: current.characterCount)
+        return (current.characterCount, selected, text)
     }
 
     func select(_ range: NSRange) -> Bool {
@@ -128,8 +244,29 @@ struct Destination: DraftField {
         return AXUIElementSetAttributeValue(field, kAXSelectedTextRangeAttribute as CFString, value) == .success
     }
 
-    func replaceSelection(with text: String) -> Bool {
-        AXUIElementSetAttributeValue(field, kAXSelectedTextAttribute as CFString, text as CFString) == .success
+    func replaceSelection(with text: String) -> AXError {
+        if input == .selection {
+            return AXUIElementSetAttributeValue(field, kAXSelectedTextAttribute as CFString, text as CFString)
+        }
+
+        // Web editors can acknowledge AXSelectedText without delivering an input event.
+        guard !secure, CGPreflightPostEventAccess(), !IsSecureEventInputEnabled(),
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+              text.rangeOfCharacter(from: .newlines) == nil,
+              !text.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }),
+              let source = CGEventSource(stateID: .privateState) else { return .notImplemented }
+        let key = CGKeyCode(text.isEmpty ? kVK_Delete : kVK_ANSI_A)
+        guard let down = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: false) else {
+            return .notImplemented
+        }
+        let units = Array(text.utf16)
+        for event in [down, up] {
+            event.flags = []
+            if !units.isEmpty { event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units) }
+            event.postToPid(pid)
+        }
+        return .success
     }
 
     private func pasteCommand() -> AXUIElement? {
@@ -157,19 +294,35 @@ struct Destination: DraftField {
     }
 
     private func confirmInsertion(of text: String) async -> Bool {
+        let start = selection?.location ?? 0
         let length = text.utf16.count
-        for _ in 0..<15 {
-            try? await Task.sleep(for: .milliseconds(35))
-            if let selection, let range = Self.selectedRange(Self.read(kAXSelectedTextRangeAttribute, in: field)),
-               range.location == selection.location + length, range.length == 0 { return true }
-            if let characterCount, let count = Self.read(kAXNumberOfCharactersAttribute, in: field) as? Int,
-               count != characterCount, count == characterCount + length - (selection?.length ?? 0) { return true }
-        }
+        let inserted = NSRange(location: start, length: length)
+        let expectedCount = characterCount.map { $0 - (selection?.length ?? 0) + length }
+        let deadline = ContinuousClock.now + .milliseconds(650)
+        repeat {
+            guard let current = snapshot(in: inserted) else { return false }
+            let atEnd = current.selection == NSRange(location: NSMaxRange(inserted), length: 0)
+            if (atEnd || current.selection == nil), current.count == expectedCount,
+               current.text?.utf16.elementsEqual(text.utf16) == true { return true }
+            try? await Task.sleep(for: .milliseconds(10))
+        } while !Task.isCancelled && ContinuousClock.now < deadline
         return false
     }
 
-    func insert(_ text: String) async -> Delivery {
-        guard stillFocused else { return .changed }
+    func insert(_ text: String, pasteOnly: Bool = false) async -> Delivery {
+        guard !text.isEmpty, stillFocused else { return .changed }
+        // Ghostty reports screen coordinates, so only send a single final line.
+        if input == .terminal {
+            return replaceSelection(with: text) == .success ? .posted : .changed
+        }
+        if !pasteOnly, selection != nil {
+            let result = replaceSelection(with: text)
+            if result == .success || result == .cannotComplete {
+                return await confirmInsertion(of: text) ? .inserted : .unconfirmed
+            }
+            guard result == .notImplemented || result == .attributeUnsupported else { return .unconfirmed }
+        }
+
         let paste = pasteCommand()
         guard stillFocused else { return .changed }
 
@@ -196,27 +349,27 @@ struct Destination: DraftField {
             return await self.confirmInsertion(of: text)
         }
         if sent { return inserted ? .inserted : .unconfirmed }
-
-        guard stillFocused else { return .changed }
-        guard selection != nil, replaceSelection(with: text) else { return .unconfirmed }
-        return await confirmInsertion(of: text) ? .inserted : .unconfirmed
+        return stillFocused ? .unconfirmed : .changed
     }
 }
 
 @MainActor
 protocol DraftField {
-    func snapshot(in range: NSRange) -> (count: Int, selection: NSRange, text: String)?
+    func snapshot(in range: NSRange) -> (count: Int?, selection: NSRange?, text: String?)?
     func select(_ range: NSRange) -> Bool
-    func replaceSelection(with text: String) -> Bool
+    func replaceSelection(with text: String) -> AXError
 }
 
 @MainActor
 final class LiveDraft {
+    enum State { case active, editing, preview, interrupted }
+
     private let field: any DraftField
     private let start: Int
     private let originalCount: Int
     private(set) var text = ""
-    private(set) var interrupted = false
+    private(set) var state = State.active
+    private var onUnconfirmedCancel: (() -> Void)?
 
     init(field: any DraftField, start: Int, originalCount: Int) {
         self.field = field
@@ -224,19 +377,48 @@ final class LiveDraft {
         self.originalCount = originalCount
     }
 
-    private func matches(_ words: String, selecting suffix: Int = 0) -> Bool {
+    private func matches(_ words: String, selecting suffix: Int = 0, afterEdit: Bool = false) async -> Bool {
         let owned = NSRange(location: start, length: words.utf16.count)
-        guard let current = field.snapshot(in: owned) else { return false }
-        return current.count == originalCount + owned.length
-            && current.selection == NSRange(location: NSMaxRange(owned) - suffix, length: suffix)
-            && current.text.utf16.elementsEqual(words.utf16)
+        let expected = NSRange(location: NSMaxRange(owned) - suffix, length: suffix)
+        let deadline = ContinuousClock.now + .milliseconds(650)
+        repeat {
+            guard let current = field.snapshot(in: owned) else { return false }
+            if current.count == originalCount + owned.length, current.selection == expected,
+               current.text?.utf16.elementsEqual(words.utf16) == true { return true }
+
+            // Web content publishes its selection and text asynchronously. Retry only the read.
+            guard afterEdit, !Task.isCancelled, ContinuousClock.now < deadline else { return false }
+            try? await Task.sleep(for: .milliseconds(10))
+        } while true
+    }
+
+    func cancel(ifUnconfirmed: @escaping () -> Void = {}) {
+        guard onUnconfirmedCancel == nil else { return }
+        onUnconfirmedCancel = ifUnconfirmed
+        switch state {
+        case .interrupted: ifUnconfirmed()
+        case .active where !text.isEmpty: Task { await update("") }
+        default: break
+        }
+    }
+
+    private func selectSuffix(_ length: Int) async -> Bool {
+        let range = NSRange(location: start + text.utf16.count - length, length: length)
+        guard field.select(range) else { return false }
+        return await matches(text, selecting: length, afterEdit: true)
     }
 
     @discardableResult
-    func update(_ words: String) -> Bool {
-        guard !interrupted else { return false }
-        interrupted = true
-        guard matches(text) else { return false }
+    func update(_ words: String) async -> Bool {
+        guard state == .active, onUnconfirmedCancel == nil || words.isEmpty else { return false }
+        state = .editing
+        defer {
+            if state == .editing {
+                state = .interrupted
+                onUnconfirmedCancel?()
+            }
+        }
+        guard await matches(text) else { return false }
 
         // Accessibility counts UTF-16 units. Never select just part of a grapheme.
         var prefix = 0
@@ -247,15 +429,26 @@ final class LiveDraft {
             words.formIndex(after: &index)
         }
 
-        let changed = NSRange(location: start + prefix, length: text.utf16.count - prefix)
-        if changed.length > 0 {
-            guard field.select(changed), matches(text, selecting: changed.length) else { return false }
+        let removed = text.utf16.count - prefix
+        if removed > 0, !(await selectSuffix(removed)) { return false }
+
+        // Esc can arrive while the editor is publishing the selection.
+        let next = onUnconfirmedCancel == nil ? words : ""
+        if next.isEmpty, prefix > 0, !(await selectSuffix(text.utf16.count)) { return false }
+
+        if !next.utf16.elementsEqual(text.utf16) {
+            let result = field.replaceSelection(with: next.isEmpty ? "" : String(words[index...]))
+            if result == .attributeUnsupported || result == .notImplemented {
+                if text.isEmpty { state = .preview }
+                return false
+            }
+            guard result == .success || result == .cannotComplete, await matches(next, afterEdit: true) else {
+                return false
+            }
         }
-        if changed.length > 0 || index < words.endIndex {
-            guard field.replaceSelection(with: String(words[index...])), matches(words) else { return false }
-        }
-        text = words
-        interrupted = false
+        text = next
+        state = .active
+        if onUnconfirmedCancel != nil, !next.isEmpty { return await update("") }
         return true
     }
 }

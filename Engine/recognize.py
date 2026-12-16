@@ -169,7 +169,7 @@ def _greedy_decode(model, logits, cache, max_new_tokens: int, *, emit=None, draf
         logits = model(mx.array([[tok, *proposal]], dtype=mx.int32), cache=cache)[0]
 
     if draft:
-        draft.tokens = gen if hit_eos and len(gen) >= 4 else []
+        draft.tokens = gen if hit_eos else []
     txt = model._tokenizer.decode(gen, skip_special_tokens=True).strip()
     return txt, hit_eos
 
@@ -177,7 +177,7 @@ def _greedy_decode(model, logits, cache, max_new_tokens: int, *, emit=None, draf
 def _checked_prefix(model, logits, cache, proposal):
     # The last few tokens often change as the speaker finishes a word.
     body = proposal[:-3]
-    if len(body) < 6:
+    if len(body) < 3:
         return logits, [], 0.0
 
     block = model(mx.array([body], dtype=mx.int32), cache=cache)[0]
@@ -195,9 +195,11 @@ def _checked_prefix(model, logits, cache, proposal):
             break
         verified += 1
 
-    # An early disagreement can change which alternatives reach Whisper.
+    # Reopen the words around early uncertainty, without replaying an agreed opening.
+    if verified < 0.75 * len(body):
+        verified = max(0, verified - 3)
     if (
-        verified < max(6, 0.75 * len(body))
+        verified < 3
         or not model._eos_token_ids().isdisjoint(choices[:verified + 1])
         or not _norm_words(model._tokenizer.decode(body[:verified], skip_special_tokens=True))
     ):
@@ -294,8 +296,10 @@ def _beam_decode_qwen(
 
         if not next_seqs:
             break
-        if emit and not finished:
-            emit(next_seqs[0])
+        if emit:
+            leading = next_scores[0] / len(next_seqs[0])
+            if all(leading > score / len(seq) for score, seq in finished):
+                emit(next_seqs[0])
         if parent_idxs != list(range(B)):
             gather_idx = mx.array(parent_idxs, dtype=mx.int32)
             for c in cache:
@@ -308,6 +312,10 @@ def _beam_decode_qwen(
     if len(finished) < num_beams:
         finished.extend(zip(active_scores, active_seqs))
     finished.sort(key=lambda x: x[0] / max(1, len(x[1])), reverse=True)
+
+    # Show the last word before Whisper checks the alternatives.
+    if emit:
+        emit(finished[0][1], complete=True)
 
     results = []
     for sc, seq in finished[:num_beams]:
@@ -421,15 +429,15 @@ def transcribe(audio, preview, qwen, whisper, tokenizer, replies, proposal=()):
     parts = []
     last_update = 0.0
 
-    def emit(tokens):
+    def emit(tokens, *, complete=False):
         nonlocal last_update
         now = time.monotonic()
-        if len(tokens) < 2 or now - last_update < 0.12:
+        if not complete and (len(tokens) < 2 or now - last_update < 0.12):
             return
         raw = qwen._tokenizer.decode(tokens, skip_special_tokens=True)
         _, text = qwen.extract_language(raw)
         # The last token may still be part of a word.
-        words = text.strip().rpartition(" ")[0]
+        words = text.strip() if complete else text.strip().rpartition(" ")[0]
         if _norm_words(words):
             last_update = now
             partial = _guard_transcript(words, (cut or len(audio)) / SAMPLE_RATE)
@@ -446,6 +454,8 @@ def transcribe(audio, preview, qwen, whisper, tokenizer, replies, proposal=()):
                 return {"text": draft(audio, qwen, emit, preview)}
             cut = len(audio)
 
+        if preview:
+            proposal = preview.tokens
         _, text = recognize(audio[:cut], qwen, whisper, tokenizer, emit if replies else None, proposal)
         proposal = ()
         if preview:

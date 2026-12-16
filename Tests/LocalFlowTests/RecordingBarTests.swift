@@ -5,6 +5,71 @@ import XCTest
 
 final class RecordingBarTests: XCTestCase {
     @MainActor
+    func testIndicatorChangesOnAcceptWithoutTakingFocus() throws {
+        _ = NSApplication.shared
+        let indicator = DictationIndicator()
+        XCTAssertFalse(indicator.canBecomeKey)
+        XCTAssertFalse(indicator.canBecomeMain)
+        XCTAssertTrue(indicator.ignoresMouseEvents)
+
+        let mark = indicator.mark
+        func render(_ time: TimeInterval, reduced: Bool = false) throws -> Data {
+            mark.update(at: time, reduced: reduced)
+            let pixels = try XCTUnwrap(mark.bitmapImageRepForCachingDisplay(in: mark.bounds))
+            mark.cacheDisplay(in: mark.bounds, to: pixels)
+            return try XCTUnwrap(pixels.representation(using: .png, properties: [:]))
+        }
+
+        let recording = try render(0.6)
+        XCTAssertNotEqual(try render(0), recording)
+        mark.acceptedAt = 0.6
+        XCTAssertEqual(try render(0.6), recording)
+        let changing = try render(0.73)
+        let glass = try render(1.1)
+        XCTAssertNotEqual(changing, recording)
+        XCTAssertNotEqual(changing, glass)
+        XCTAssertNotEqual(try render(2.5), glass)
+
+        let still = try render(0.6, reduced: true)
+        XCTAssertEqual(try render(2.5, reduced: true), still)
+        mark.acceptedAt = nil
+        XCTAssertNotEqual(try render(0, reduced: true), still)
+        XCTAssertEqual(try render(0.6), recording)
+    }
+
+    @MainActor
+    func testHourglassLeavesClearSpaceAroundTheWaist() throws {
+        _ = NSApplication.shared
+        let indicator = DictationIndicator()
+        let mark = indicator.mark
+        mark.acceptedAt = 0
+        mark.update(at: 1, reduced: true)
+
+        let pixels = try XCTUnwrap(mark.bitmapImageRepForCachingDisplay(in: mark.bounds))
+        mark.cacheDisplay(in: mark.bounds, to: pixels)
+        let mid = pixels.pixelsHigh / 2
+        let x = pixels.pixelsWide / 3
+        XCTAssertEqual(try XCTUnwrap(pixels.colorAt(x: x, y: mid)).alphaComponent, 0)
+        XCTAssertGreaterThan(try XCTUnwrap(pixels.colorAt(x: x, y: mid / 3)).alphaComponent, 0.8)
+    }
+
+    @MainActor
+    func testIndicatorStaysWithTheCaretOnItsOwnDisplay() throws {
+        let screens = [NSRect(x: -900, y: 0, width: 900, height: 600), NSRect(x: 0, y: 0, width: 800, height: 600)]
+        var caret = NSRect(x: -420, y: 270, width: 0, height: 17)
+        let rect = try XCTUnwrap(DictationIndicator.frame(after: caret, screens: screens))
+        XCTAssertGreaterThan(rect.minX, caret.maxX)
+        XCTAssertGreaterThan(rect.midY, caret.midY)
+        caret.size.height = 26
+        let tall = try XCTUnwrap(DictationIndicator.frame(after: caret, screens: screens))
+        XCTAssertGreaterThan(tall.width, rect.width)
+        caret.origin.y = 574
+        XCTAssertNil(DictationIndicator.frame(after: caret, screens: screens))
+        caret.origin = NSPoint(x: -1, y: 270)
+        XCTAssertNil(DictationIndicator.frame(after: caret, screens: screens))
+    }
+
+    @MainActor
     func testLongTranscriptCanScrollToLastLine() async throws {
         _ = NSApplication.shared
         let text = String(repeating: "This is a long dictation. ", count: 160) + "Last line."
@@ -158,8 +223,23 @@ final class RecordingBarTests: XCTestCase {
         captionView.setFrameOrigin(NSPoint(x: 24, y: waveform.frame.maxY + 10))
         example.addSubview(waveform)
         example.addSubview(captionView)
+        let indicator = DictationIndicator()
+        let glyph = indicator.mark
+        example.addSubview(glyph)
+        func positionIndicator() {
+            let center = caption.indicatorCenter
+            glyph.setFrameOrigin(NSPoint(x: captionView.frame.minX + center.x - caption.frame.minX - glyph.bounds.midX,
+                                         y: captionView.frame.minY + center.y - caption.frame.minY - glyph.bounds.midY))
+        }
+        glyph.update(at: 0, reduced: false)
+        positionIndicator()
         try capture(example, "draft")
         caption.update(text)
+        positionIndicator()
+        waveform.beginProcessing()
+        waveform.present(controls: 0, processing: 1)
+        glyph.acceptedAt = 0
+        glyph.update(at: 1, reduced: false)
         try capture(example, "draft-long")
 
         let longCard = TranscriptCard(

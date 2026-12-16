@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import Carbon.HIToolbox
 import IOKit.hidsystem
 import ServiceManagement
 
@@ -299,7 +300,7 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         let target = Destination.focused()
-        guard target?.secure != true else { return }
+        guard !IsSecureEventInputEnabled(), target?.secure != true else { return }
 
         let mic = Microphone { [weak self] mic, event in
             guard let self, let take = self.dictation, take.mic === mic, self.settings.state == .recording else { return }
@@ -320,9 +321,8 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
         dictation = take
         settings.issue = nil
         settings.state = .recording
-        bar.listen(handsFree: handsFree)
-
         mic.start(uid: settings.options.microphoneUID)
+        bar.listen(handsFree: handsFree, at: take.draft == nil ? nil : target)
     }
 
     private func preview(_ take: Dictation, count: Int, level: CGFloat) {
@@ -338,17 +338,23 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let audio = await take.mic.preview(from: take.rolling.offset)
             guard dictation === take, settings.state == .recording else { return }
             let result = try? await engine.transcribe(audio, pass: first ? .first : .continuation) { words in
-                self.show(words, for: take, partial: true)
+                await self.show(words, for: take, partial: true)
             }
-            if let result { show(result.text, for: take, consumed: result.consumed) }
+            if let result { await show(result.text, for: take, consumed: result.consumed) }
         }
     }
 
-    private func show(_ words: String, for take: Dictation, consumed: Int = 0, partial: Bool = false) {
+    private func show(_ words: String, for take: Dictation, consumed: Int = 0, partial: Bool = false) async {
         guard dictation === take,
               let next = take.rolling.append(words, consumed: consumed, partial: partial) else { return }
         let text = settings.options.lowercase ? next.lowercased() : next
-        if take.draft?.update(text) != true { bar.preview(text) }
+        let inserted = await take.draft?.update(text)
+        guard dictation === take else { return }
+        if inserted == true {
+            bar.followDraft()
+        } else {
+            bar.preview(text)
+        }
     }
 
     @objc private func cancel() {
@@ -359,9 +365,16 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else if settings.state == .transcribing {
             settings.state = .discarding
         }
-        dictation?.eraseDraft()
-        dictation = nil
         bar.hide()
+        discardDraft(dictation?.draft)
+        dictation = nil
+    }
+
+    private func discardDraft(_ draft: LiveDraft?) {
+        draft?.cancel { [weak self, weak draft] in
+            guard let self, self.dictation == nil || self.dictation?.draft === draft else { return }
+            self.bar.notice("Check the field for leftover draft text")
+        }
     }
 
     @objc private func finish() {
@@ -389,7 +402,7 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
                 do {
                     let text = try await take.rolling.finish(samples, using: engine) { words in
-                        self.show(words, for: take, partial: true)
+                        await self.show(words, for: take, partial: true)
                     }
                     guard settings.state == .transcribing else { return }
                     await deliver(settings.options.lowercase ? text.lowercased() : text, for: take)
@@ -407,8 +420,8 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func deliver(_ text: String, for take: Dictation) async {
         guard !text.isEmpty else {
-            take.eraseDraft()
-            bar.noSpeech()
+            bar.notice("No speech detected")
+            discardDraft(take.draft)
             return
         }
         guard let target = take.target else {
@@ -418,8 +431,10 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
             bar.offer(text, reason: reason)
             return
         }
-        if let draft = take.draft, draft.interrupted || !draft.text.isEmpty {
-            if draft.update(text) {
+        if let draft = take.draft, draft.state == .interrupted || !draft.text.isEmpty {
+            let updated = await draft.update(text)
+            guard dictation === take else { return }
+            if updated {
                 bar.hide()
             } else {
                 bar.offer(text, reason: "Your field may still contain a draft. Check it before pasting the full transcript.")
@@ -427,10 +442,10 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
-        let delivery = await target.insert(text)
+        let delivery = await target.insert(text, pasteOnly: take.draft?.state == .preview)
         guard settings.state == .transcribing else { return }
         switch delivery {
-        case .inserted: bar.hide()
+        case .inserted, .posted: bar.hide()
         case .changed: bar.offer(text, reason: "Couldn’t verify the cursor. Copy your text to keep it.")
         case .unconfirmed: bar.offer(text, reason: "Check your document before pasting again.")
         }
@@ -450,9 +465,5 @@ private final class Dictation {
         self.mic = mic
         self.target = target
         draft = target?.makeDraft()
-    }
-
-    func eraseDraft() {
-        if let draft, !draft.text.isEmpty { draft.update("") }
     }
 }

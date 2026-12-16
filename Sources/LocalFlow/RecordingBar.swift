@@ -14,6 +14,8 @@ final class RecordingBar: NSPanel {
     private var caption: DraftCaption? {
         willSet { caption?.orderOut(nil) }
     }
+    private let indicator = DictationIndicator()
+    private var target: Destination?
     private var guides: NSPanel?
     private var motion: OverlayMotion?
     private var displayLink: CADisplayLink?
@@ -37,7 +39,7 @@ final class RecordingBar: NSPanel {
 
     required init?(coder: NSCoder) { nil }
 
-    func listen(handsFree: Bool) {
+    func listen(handsFree: Bool, at target: Destination?) {
         guard let display = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
                 ?? NSScreen.main else { return }
         let capsule = RecordingCapsule(mode: handsFree ? .handsFree : .hold, edge: edge)
@@ -45,6 +47,9 @@ final class RecordingBar: NSPanel {
         let start = edge.frame(for: edge.capsuleSize(length: 72), in: display.visibleFrame)
         show(capsule, label: "Listening", action: .appear, start: start,
              to: OverlayPose(frame: frame, controls: handsFree ? 1 : 0))
+        self.target = target
+        indicator.mark.acceptedAt = nil
+        followDraft()
     }
 
     func meter(_ level: CGFloat) {
@@ -53,10 +58,38 @@ final class RecordingBar: NSPanel {
 
     func preview(_ text: String) {
         guard !ignoresMouseEvents, contentView is RecordingCapsule else { return }
+        target = nil
         if caption == nil { caption = DraftCaption() }
         caption?.update(text)
         if guides == nil, motion?.action != .dock {
             caption?.present(beside: self, edge: edge)
+            followDraft()
+        }
+    }
+
+    func followDraft() {
+        guard !ignoresMouseEvents, guides == nil, motion?.action != .dock,
+              contentView is RecordingCapsule else { return }
+        let location: NSRect
+        if let caret = target?.trailingCaret,
+           let rect = DictationIndicator.frame(after: caret, screens: NSScreen.screens.map(\.visibleFrame)) {
+            location = rect
+        } else {
+            let center: NSPoint
+            if let caption, caption.isVisible {
+                center = caption.indicatorCenter
+            } else {
+                let bar = motion?.to.frame ?? frame
+                center = NSPoint(x: edge == .right ? bar.minX - 16 : bar.maxX + 16, y: bar.midY)
+            }
+            let side = DictationIndicator.size
+            location = NSRect(x: (center.x - side / 2).rounded(), y: (center.y - side / 2).rounded(),
+                              width: side, height: side)
+        }
+        if location != indicator.frame { indicator.setFrame(location, display: false) }
+        if !indicator.isVisible {
+            indicator.mark.update(at: CACurrentMediaTime())
+            indicator.orderFrontRegardless()
         }
     }
 
@@ -64,14 +97,14 @@ final class RecordingBar: NSPanel {
         guard let capsule = contentView as? RecordingCapsule, let display = screen ?? NSScreen.main else { return }
         clearGuides()
         capsule.beginProcessing()
+        indicator.mark.acceptedAt = CACurrentMediaTime()
         announce("Transcribing")
         let frame = edge.frame(for: edge.capsuleSize(length: 84), in: display.visibleFrame)
         animate(.process, to: OverlayPose(frame: frame, processing: 1))
     }
 
-    func noSpeech() {
+    func notice(_ message: String) {
         guard let display = screen ?? NSScreen.main else { return }
-        let message = "No speech detected"
         let view = NSHostingView(rootView: Text(message)
             .font(.callout.weight(.medium)).foregroundStyle(.white)
             .padding(.horizontal, 14).frame(height: 30).background(.black, in: Capsule()))
@@ -93,6 +126,8 @@ final class RecordingBar: NSPanel {
     }
 
     func hide() {
+        target = nil
+        indicator.orderOut(nil)
         caption = nil
         guard isVisible, motion?.action != .dismiss else { return }
         clearGuides()
@@ -123,6 +158,8 @@ final class RecordingBar: NSPanel {
     }
 
     private func show(_ view: NSView, label: String, action: OverlayMotion.Action, start: NSRect, to: OverlayPose) {
+        target = nil
+        indicator.orderOut(nil)
         caption = nil
         clearGuides()
         ignoresMouseEvents = false
@@ -151,6 +188,7 @@ final class RecordingBar: NSPanel {
     @objc private func tick(_ link: CADisplayLink) {
         let now = link.targetTimestamp
         let dt = max(0, now - lastFrameTime)
+        let refreshCaret = Int(now * 2) != Int(lastFrameTime * 2)
         lastFrameTime = now
         let capsule = contentView as? RecordingCapsule
         if let motion {
@@ -173,7 +211,10 @@ final class RecordingBar: NSPanel {
             if now >= motion.start + motion.duration {
                 self.motion = nil
                 invalidateShadow()
-                if motion.action == .dock { caption?.present(beside: self, edge: edge) }
+                if motion.action == .dock || motion.action == .process {
+                    caption?.present(beside: self, edge: edge)
+                }
+                if motion.action != .dismiss { followDraft() }
                 if motion.action == .dismiss {
                     orderOut(nil)
                     contentView = nil
@@ -183,6 +224,8 @@ final class RecordingBar: NSPanel {
         (guides?.contentView as? EdgeGuides)?.advance(by: dt)
         if let capsule, isVisible {
             capsule.advance(by: dt)
+            if refreshCaret, target != nil { followDraft() }
+            if indicator.isVisible { indicator.mark.update(at: now) }
         } else if motion == nil {
             link.invalidate()
             displayLink = nil
@@ -204,6 +247,7 @@ final class RecordingBar: NSPanel {
     fileprivate func drag(to point: NSPoint, capsule: RecordingCapsule) {
         guard !ignoresMouseEvents, capsule === contentView, let display = screen else { return }
         if guides == nil {
+            indicator.orderOut(nil)
             caption?.orderOut(nil)
             let panel = NSPanel(contentRect: display.frame, styleMask: [.borderless, .nonactivatingPanel],
                                 backing: .buffered, defer: true)
@@ -281,8 +325,13 @@ final class DraftCaption: NSPanel {
         label.setAccessibilityLabel("Live draft")
         let x = tag.frame.maxX + 8
         let height = label.intrinsicContentSize.height
-        label.frame = NSRect(x: x, y: floor((frame.height - height) / 2), width: frame.width - x - 14, height: height)
+        label.frame = NSRect(x: x, y: floor((frame.height - height) / 2), width: frame.width - x - 36, height: height)
         background.contentView?.addSubview(label)
+    }
+
+    var indicatorCenter: NSPoint {
+        let end = label.frame.minX + min(label.frame.width, label.intrinsicContentSize.width)
+        return NSPoint(x: frame.minX + end + 14, y: frame.midY + 1)
     }
 
     func update(_ text: String) {
@@ -396,7 +445,7 @@ final class EdgeGuides: NSView {
 final class RecordingCapsule: NSView {
     enum Mode { case handsFree, hold, processing }
 
-    private var mode: Mode
+    private(set) var mode: Mode
     private var samples = [CGFloat](repeating: 0, count: 10)
     private var levels = [CGFloat](repeating: 0, count: 10)
     private var spin: CGFloat = 0
