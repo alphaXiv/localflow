@@ -105,6 +105,7 @@ final class RecordingBar: NSPanel {
 
     /// The final text is in the field.
     func done() {
+        follow()
         target = nil
         indicator.complete()
     }

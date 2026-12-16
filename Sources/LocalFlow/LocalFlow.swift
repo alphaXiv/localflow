@@ -325,13 +325,13 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
         mic.start(uid: settings.options.microphoneUID)
         bar.listen(handsFree: handsFree, at: take.draft == nil ? nil : target)
 
-        // Focus can arrive after the microphone starts: at once in a newly activated editor, two seconds on in Electron.
-        if target == nil, let window = Destination.windowAwaitingFocus() {
-            Task {
+        // Focus can arrive after the microphone starts: at once in a newly activated editor, two seconds on in Chromium.
+        if target == nil, let pending = Destination.windowAwaitingFocus() {
+            let search = Task {
                 for _ in 0..<20 {
                     try? await Task.sleep(for: .milliseconds(150))
-                    guard dictation === take, settings.state == .recording else { return }
-                    guard let target = Destination.focused(in: window), let draft = target.makeDraft() else { continue }
+                    guard dictation === take, settings.state == .recording || settings.state == .transcribing else { return }
+                    guard let target = Destination.focused(in: pending.window), let draft = target.makeDraft() else { continue }
 
                     take.target = target
                     take.draft = draft
@@ -339,6 +339,8 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     return
                 }
             }
+            // Only Chromium's tree is sure to come, so the finished words wait for that search alone.
+            if pending.building { take.search = search }
         }
     }
 
@@ -437,6 +439,8 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
             discardDraft(take.draft)
             return
         }
+        await take.search?.value
+        guard dictation === take else { return }
         guard let target = take.target else {
             let reason = AXIsProcessTrusted()
                 ? "LocalFlow couldn’t access a text field. Copy your text to paste it yourself."
@@ -470,6 +474,7 @@ private final class Dictation {
     let mic: Microphone
     var target: Destination?
     var draft: LiveDraft?
+    var search: Task<Void, Never>?
     var rolling = RollingPreview()
     var lastUpdate = 0
     var lastVoice = -12_000

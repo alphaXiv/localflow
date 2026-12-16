@@ -33,8 +33,8 @@ struct Destination: DraftField {
         return AXUIElementIsAttributeSettable(field, name as CFString, &result) == .success && result.boolValue
     }
 
-    /// The front window of an app that has not published its focus yet, after asking Electron to publish it.
-    static func windowAwaitingFocus() -> AXUIElement? {
+    /// The front window of an app that has not published its focus yet, and whether Chromium is now building the tree that holds it.
+    static func windowAwaitingFocus() -> (window: AXUIElement, building: Bool)? {
         guard AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
               let owner = NSWorkspace.shared.frontmostApplication,
               owner.processIdentifier != getpid() else { return nil }
@@ -46,8 +46,18 @@ struct Destination: DraftField {
               CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
 
         // Chromium builds its tree two seconds after the last request, so ask once.
-        AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-        return (value as! AXUIElement)
+        var building = AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue) == .success
+        if !building {
+            // Browsers answer only to the attribute other apps read as VoiceOver running, so it goes to Chromium bundles alone.
+            let frameworks = owner.bundleURL?.appendingPathComponent("Contents/Frameworks").path ?? ""
+            let chromium = (try? FileManager.default.contentsOfDirectory(atPath: frameworks))?
+                .contains { $0.hasSuffix(" Framework.framework") } == true
+
+            // Chrome honors this and still reports an error.
+            if chromium { AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue) }
+            building = chromium
+        }
+        return (value as! AXUIElement, building)
     }
 
     static func focused(in window: AXUIElement? = nil) -> Destination? {
