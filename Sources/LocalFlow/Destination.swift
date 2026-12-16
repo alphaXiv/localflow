@@ -33,6 +33,7 @@ struct Destination: DraftField {
         return AXUIElementIsAttributeSettable(field, name as CFString, &result) == .success && result.boolValue
     }
 
+    /// The front window of an app that has not published its focus yet, after asking Electron to publish it.
     static func windowAwaitingFocus() -> AXUIElement? {
         guard AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
               let owner = NSWorkspace.shared.frontmostApplication,
@@ -43,6 +44,9 @@ struct Destination: DraftField {
         guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &focus) == .noValue,
               let value = read(kAXFocusedWindowAttribute, in: app),
               CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+
+        // Chromium builds its tree two seconds after the last request, so ask once.
+        AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         return (value as! AXUIElement)
     }
 
@@ -63,6 +67,13 @@ struct Destination: DraftField {
         func element(_ name: String, in parent: AXUIElement) -> AXUIElement? {
             guard let ref = read(name, parent), CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }
             return (ref as! AXUIElement)
+        }
+
+        func showsText(_ element: AXUIElement, depth: Int = 0) -> Bool {
+            let children = read(kAXChildrenAttribute, element) as? [AXUIElement] ?? []
+            return children.contains { child in
+                read(kAXRoleAttribute, child) as? String == kAXStaticTextRole || (depth < 3 && showsText(child, depth: depth + 1))
+            }
         }
 
         @MainActor func editor(for focus: AXUIElement) -> Destination? {
@@ -120,11 +131,10 @@ struct Destination: DraftField {
                     if range?.location == 0, range?.length == 0, let n = count, (1...1024).contains(n),
                        let value = read(kAXValueAttribute, field) as? String, value.hasSuffix("\n") {
                         let prompt = String(value.dropLast())
-                        if (web && prompt.isEmpty) || (!prompt.isEmpty &&
-                            (prompt == read(kAXPlaceholderValueAttribute, field) as? String ||
-                             prompt == read(kAXDescriptionAttribute, field) as? String)) {
-                            count = 0
-                        }
+                        let named = prompt == read(kAXPlaceholderValueAttribute, field) as? String
+                            || prompt == read(kAXDescriptionAttribute, field) as? String
+                        // A placeholder that animates matches no attribute, but the editor has no text element for it.
+                        if prompt.isEmpty ? web : (named || (web && !showsText(field))) { count = 0 }
                     }
                     var selected: String?
                     if let range, range.length > 0 {
@@ -144,11 +154,6 @@ struct Destination: DraftField {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.2)
         if let originalWindow, element(kAXFocusedWindowAttribute, in: app) != originalWindow { return nil }
-
-        let manual = "AXManualAccessibility"
-        if read(manual, app) as? Bool == false {
-            AXUIElementSetAttributeValue(app, manual as CFString, kCFBooleanTrue)
-        }
 
         if let field = element(kAXFocusedUIElementAttribute, in: app),
            originalWindow == nil || element(kAXWindowAttribute, in: field) == originalWindow,
@@ -191,31 +196,18 @@ struct Destination: DraftField {
         return current.selection == nil && characterCount == 0
     }
 
-    func requestTextLayout() -> (() -> Void)? {
-        guard input == .typing, Self.read("AXSelectedTextMarkerRange", in: field) != nil,
-              trailingCaret == nil else { return nil }
-        let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 0.2)
-        let key = "AXEnhancedUserInterface"
-        guard Self.read(key, in: app) as? Bool != true else { return nil }
-
-        // Chromium defers layout by two seconds and restarts the timer on every request.
-        AXUIElementSetAttributeValue(app, key as CFString, kCFBooleanTrue)
-        return { AXUIElementSetAttributeValue(app, key as CFString, kCFBooleanFalse) }
-    }
-
+    /// `atEnd` when no text follows the caret on its line.
     var trailingCaret: (bounds: NSRect, atEnd: Bool)? {
-        guard !secure, !IsSecureEventInputEnabled(), NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+        guard let current = refocused(), var selection = current.selection, selection.length == 0,
               let primary = NSScreen.screens.first else { return nil }
-
-        let attributes = [kAXFocusedAttribute, kAXSelectedTextRangeAttribute, kAXNumberOfCharactersAttribute]
-        var values: CFArray?
-        guard AXUIElementCopyMultipleAttributeValues(field, attributes as CFArray, [], &values) == .success,
-              let fields = values as? [AnyObject], fields.count == attributes.count, fields[0] as? Bool == true,
-              var selection = Self.selectedRange(fields[1]), selection.length == 0 else { return nil }
         let end = selection.location
-        let count = fields[2] as? Int ?? (Self.read(kAXValueAttribute, in: field) as? String)?.utf16.count
-        let atEnd = end == count
+        // Chromium counts line breaks in its length but not in its selection, so only the text shows where it ends.
+        var one = CFRange(location: end, length: 1)
+        var next: CFTypeRef?
+        let reading = AXValueCreate(.cfRange, &one).map {
+            AXUIElementCopyParameterizedAttributeValue(field, kAXStringForRangeParameterizedAttribute as CFString, $0, &next)
+        }
+        var atEnd = end == current.characterCount || reading == .noValue || ["", "\n"].contains(next as? String)
 
         func bounds(_ attribute: String, _ parameter: CFTypeRef?) -> CGRect? {
             var value: CFTypeRef?
@@ -230,16 +222,32 @@ struct Destination: DraftField {
         // TextKit can report an empty range a full line above its insertion point.
         var previous = end > 0 ? CFRange(location: end - 1, length: 1) : selection
         let range = kAXBoundsForRangeParameterizedAttribute
-        var result = bounds(range, AXValueCreate(.cfRange, &previous))
+        let marker = Self.read("AXSelectedTextMarkerRange", in: field).flatMap { bounds("AXBoundsForTextMarkerRange", $0) }
+        var result = marker.flatMap { $0.width <= 2 ? $0 : nil } ?? bounds(range, AXValueCreate(.cfRange, &previous))
         if result == nil, end > 0 {
             result = bounds(range, AXValueCreate(.cfRange, &selection))
         }
-        if result == nil, let marker = Self.read("AXSelectedTextMarkerRange", in: field),
-           let rect = bounds("AXBoundsForTextMarkerRange", marker), rect.width <= 2 {
-            result = rect
-        }
         if result == nil, input == .typing, end > 0, atEnd {
             result = singleLineEnd(length: end)
+        }
+
+        // Chromium gives a line without text no caret, only the box around it.
+        if result == nil, input == .typing, end == 0 || atEnd {
+            var line = marker
+            if line.map({ $0.height > 32 }) != false {
+                // That box is the whole field, whose first line sits inside its padding.
+                line = nil
+                var whole = CGRect.zero
+                if end == 0, let frame = Self.read("AXFrame", in: field), CFGetTypeID(frame) == AXValueGetTypeID(),
+                   AXValueGetValue(frame as! AXValue, .cgRect, &whole), whole.height >= 18 {
+                    let inset = min((whole.height - 18) / 2, 10)
+                    line = CGRect(x: whole.minX + inset, y: whole.minY + inset, width: 0, height: 18)
+                }
+            }
+            if let line {
+                result = CGRect(x: line.minX, y: line.minY, width: 0, height: line.height)
+                atEnd = true
+            }
         }
         guard var rect = result else { return nil }
 
@@ -371,32 +379,17 @@ struct Destination: DraftField {
         return nil
     }
 
-    private func confirmInsertion(of text: String) async -> Bool {
-        let start = selection?.location ?? 0
-        let length = text.utf16.count
-        let inserted = NSRange(location: start, length: length)
-        let expectedCount = characterCount.map { $0 - (selection?.length ?? 0) + length }
-        let deadline = ContinuousClock.now + .milliseconds(650)
-        repeat {
-            guard let current = snapshot(in: inserted) else { return false }
-            let atEnd = current.selection == NSRange(location: NSMaxRange(inserted), length: 0)
-            if (atEnd || current.selection == nil), current.count == expectedCount,
-               current.text?.utf16.elementsEqual(text.utf16) == true { return true }
-            try? await Task.sleep(for: .milliseconds(10))
-        } while !Task.isCancelled && ContinuousClock.now < deadline
-        return false
-    }
-
     func insert(_ text: String, pasteOnly: Bool = false) async -> Delivery {
         guard !text.isEmpty, stillFocused else { return .changed }
         // Ghostty reports screen coordinates, so only send a single final line.
         if input == .terminal {
             return replaceSelection(with: text) == .success ? .posted : .changed
         }
+        let start = selection?.location ?? 0
         if !pasteOnly, selection != nil {
             let result = replaceSelection(with: text)
             if result == .success || result == .cannotComplete {
-                return await confirmInsertion(of: text) ? .inserted : .unconfirmed
+                return await landing(of: text, from: start) != nil ? .inserted : .unconfirmed
             }
             guard result == .notImplemented || result == .attributeUnsupported else { return .unconfirmed }
         }
@@ -424,7 +417,7 @@ struct Destination: DraftField {
                 }
                 sent = true
             }
-            return await self.confirmInsertion(of: text)
+            return await self.landing(of: text, from: start) != nil
         }
         if sent { return inserted ? .inserted : .unconfirmed }
         return stillFocused ? .unconfirmed : .changed
@@ -438,35 +431,65 @@ protocol DraftField {
     func replaceSelection(with text: String) -> AXError
 }
 
+extension DraftField {
+    /// Waits for `text` to end at the caret, then returns where it starts, how long the rest of the field is,
+    /// and how far the field's text runs ahead of its selection.
+    /// An editor can drop a placeholder or an empty line's break under the first words, so only the caret locates them.
+    func landing(of text: String, from start: Int) async -> (start: Int, count: Int, drift: Int)? {
+        let length = text.utf16.count
+        let deadline = ContinuousClock.now + .milliseconds(650)
+        repeat {
+            guard let glance = snapshot(in: NSRange()) else { return nil }
+            let caret = glance.selection ?? NSRange(location: start + length, length: 0)
+            if caret.length == 0, caret.location >= length, let count = glance.count, count >= caret.location {
+                // WebKit counts a break between paragraphs twice in its text and once in its selection.
+                let begin = caret.location - length
+                let nearby = NSRange(location: begin, length: min(length + 32, count - begin))
+                guard let current = snapshot(in: nearby) else { return nil }
+                if current.selection == glance.selection, current.count == count,
+                   let found = (current.text as NSString?)?.range(of: text, options: .literal), found.location != NSNotFound {
+                    return (begin, count - length, found.location)
+                }
+            }
+            guard !Task.isCancelled, ContinuousClock.now < deadline else { return nil }
+            try? await Task.sleep(for: .milliseconds(10))
+        } while true
+    }
+}
+
 @MainActor
 final class LiveDraft {
     enum State { case active, editing, preview, interrupted }
 
     private let field: any DraftField
-    private let start: Int
-    private let originalCount: Int
+    /// The caret and the field's length before the draft.
+    private let empty: (start: Int, count: Int, drift: Int)
+    /// The same once the field holds words, as `landing` found them.
+    private var filled: (start: Int, count: Int, drift: Int)
     private(set) var text = ""
     private(set) var state = State.active
     private var onUnconfirmedCancel: (() -> Void)?
 
     init(field: any DraftField, start: Int, originalCount: Int) {
         self.field = field
-        self.start = start
-        self.originalCount = originalCount
+        empty = (start, originalCount, 0)
+        filled = empty
     }
 
     private func matches(_ words: String, selecting suffix: Int = 0, afterEdit: Bool = false) async -> Bool {
-        let owned = NSRange(location: start, length: words.utf16.count)
+        let home = words.isEmpty ? empty : filled
+        let owned = NSRange(location: home.start, length: words.utf16.count)
         let expected = NSRange(location: NSMaxRange(owned) - suffix, length: suffix)
         let deadline = ContinuousClock.now + .milliseconds(650)
         repeat {
-            guard let current = field.snapshot(in: owned) else { return false }
-            if current.count == originalCount + owned.length, current.selection == expected,
+            let shown = NSRange(location: owned.location + home.drift, length: owned.length)
+            guard let current = field.snapshot(in: shown) else { return false }
+            if current.count == home.count + owned.length, current.selection == expected,
                current.text?.utf16.elementsEqual(words.utf16) == true { return true }
 
             // A missing attribute can be transient. A known change before our edit is a hard stop.
             if !afterEdit {
-                if let count = current.count, count != originalCount + owned.length { return false }
+                if let count = current.count, count != home.count + owned.length { return false }
                 if let selection = current.selection, selection != expected { return false }
                 if let text = current.text, !text.utf16.elementsEqual(words.utf16) { return false }
             }
@@ -486,7 +509,7 @@ final class LiveDraft {
     }
 
     private func selectSuffix(_ length: Int) async -> Bool {
-        let range = NSRange(location: start + text.utf16.count - length, length: length)
+        let range = NSRange(location: filled.start + text.utf16.count - length, length: length)
         guard field.select(range) else { return false }
         return await matches(text, selecting: length, afterEdit: true)
     }
@@ -528,7 +551,11 @@ final class LiveDraft {
                 if text.isEmpty { state = .preview }
                 return false
             }
-            guard result == .success || result == .cannotComplete, await matches(next, afterEdit: true) else {
+            guard result == .success || result == .cannotComplete else { return false }
+            if text.isEmpty {
+                guard let home = await field.landing(of: next, from: empty.start) else { return false }
+                filled = home
+            } else if !(await matches(next, afterEdit: true)) {
                 return false
             }
         }

@@ -325,15 +325,19 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
         mic.start(uid: settings.options.microphoneUID)
         bar.listen(handsFree: handsFree, at: take.draft == nil ? nil : target)
 
-        // A newly activated editor can publish its focus after the microphone starts.
+        // Focus can arrive after the microphone starts: at once in a newly activated editor, two seconds on in Electron.
         if target == nil, let window = Destination.windowAwaitingFocus() {
             Task {
-                try? await Task.sleep(for: .milliseconds(150))
-                guard dictation === take, settings.state == .recording, take.lastUpdate == 0,
-                      let target = Destination.focused(in: window), let draft = target.makeDraft() else { return }
-                take.target = target
-                take.draft = draft
-                bar.followDraft(at: target)
+                for _ in 0..<20 {
+                    try? await Task.sleep(for: .milliseconds(150))
+                    guard dictation === take, settings.state == .recording else { return }
+                    guard let target = Destination.focused(in: window), let draft = target.makeDraft() else { continue }
+
+                    take.target = target
+                    take.draft = draft
+                    bar.followDraft(at: target)
+                    return
+                }
             }
         }
     }

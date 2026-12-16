@@ -305,6 +305,55 @@ final class DictationTests: XCTestCase {
     }
 
     @MainActor
+    func testAnimatedPlaceholderIsNotPartOfTheDocument() {
+        let app = AXUIElementCreateApplication(getpid())
+        let editor = AXUIElementCreateApplication(123456)
+        let line = AXUIElementCreateApplication(123457)
+        let words = AXUIElementCreateApplication(123458)
+        var range = CFRange(location: 0, length: 0)
+        let caret = AXValueCreate(.cfRange, &range)
+        for typed in [false, true] {
+            let target = Destination.resolve(pid: getpid(), canSet: { _, element in element == editor }) { key, element in
+                switch (key, element) {
+                case (kAXFocusedUIElementAttribute, app): return editor
+                case (kAXRoleAttribute, editor): return kAXTextAreaRole as CFString
+                case ("AXEditableAncestor", editor): return editor
+                case (kAXSelectedTextRangeAttribute, editor): return caret
+                case (kAXPlaceholderValueAttribute, editor): return "Who is working on proofs?" as CFString
+                case (kAXNumberOfCharactersAttribute, editor): return 6 as NSNumber
+                case (kAXValueAttribute, editor): return "Which\n" as CFString
+                case (kAXChildrenAttribute, editor): return [line] as CFArray
+                case (kAXRoleAttribute, line): return kAXGroupRole as CFString
+                case (kAXChildrenAttribute, line) where typed: return [words] as CFArray
+                case (kAXRoleAttribute, words): return kAXStaticTextRole as CFString
+                default: return nil
+                }
+            }
+            XCTAssertEqual(target?.characterCount, typed ? 6 : 0)
+        }
+    }
+
+    @MainActor
+    func testFirstWordsLandWhereTheEditorPutsThem() async {
+        let placeholder = WebEditor(lead: "", filler: "Reply to the thread\n", drift: 0)
+        let paragraphs = WebEditor(lead: "Existing paragraph.\n\n", filler: "\n", drift: 1)
+        for editor in [placeholder, paragraphs] {
+            guard let before = editor.snapshot(in: NSRange()), let caret = before.selection, let count = before.count else {
+                return XCTFail()
+            }
+            let draft = LiveDraft(field: editor, start: caret.location, originalCount: count)
+
+            await draft.expectUpdate("Let us")
+            await draft.expectUpdate("Let's meet")
+            XCTAssertEqual(editor.value, editor.lead + "Let's meet")
+
+            await draft.expectUpdate("")
+            XCTAssertEqual(editor.value, editor.lead + editor.filler)
+            XCTAssertEqual(draft.state, .active)
+        }
+    }
+
+    @MainActor
     func testSelectableContentDoesNotAuthorizeTyping() {
         let app = AXUIElementCreateApplication(getpid())
         let focus = AXUIElementCreateApplication(123456)
@@ -648,6 +697,42 @@ private final class DraftTextView: NSTextView, DraftField {
         if let writeFailure { return writeFailure }
         setAccessibilitySelectedText(text)
         publishing = onDelayedRead != nil
+        return .success
+    }
+}
+
+/// An editor as a browser reports it: an empty draft shows `filler`, and the text runs `drift` units ahead of the selection.
+@MainActor
+private final class WebEditor: DraftField {
+    let lead: String
+    let filler: String
+    let drift: Int
+    private var draft = ""
+    private var selected = NSRange()
+
+    init(lead: String, filler: String, drift: Int) {
+        self.lead = lead
+        self.filler = filler
+        self.drift = drift
+    }
+
+    var value: String { lead + (draft.isEmpty ? filler : draft) }
+    private var origin: Int { lead.utf16.count - drift }
+
+    func snapshot(in range: NSRange) -> (count: Int?, selection: NSRange?, text: String?)? {
+        let value = value as NSString
+        let text = NSMaxRange(range) <= value.length ? value.substring(with: range) : nil
+        return (value.length, NSRange(location: origin + selected.location, length: selected.length), text)
+    }
+
+    func select(_ range: NSRange) -> Bool {
+        selected = NSRange(location: range.location - origin, length: range.length)
+        return true
+    }
+
+    func replaceSelection(with text: String) -> AXError {
+        draft = (draft as NSString).replacingCharacters(in: selected, with: text)
+        selected = NSRange(location: selected.location + text.utf16.count, length: 0)
         return .success
     }
 }

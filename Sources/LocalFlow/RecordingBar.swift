@@ -4,12 +4,9 @@ import AppKit
 @MainActor
 final class RecordingBar: NSPanel {
     let indicator = DictationIndicator()
-    private var releaseLayout: (() -> Void)?
     private var caretPoll: Timer?
     private var target: Destination? {
         didSet {
-            releaseLayout?()
-            releaseLayout = target?.requestTextLayout()
             caretPoll?.invalidate()
             guard target != nil else { return }
             // Scrolling or moving a window moves the caret without a draft update.
