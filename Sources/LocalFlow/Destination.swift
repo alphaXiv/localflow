@@ -341,16 +341,24 @@ struct Destination: DraftField {
         return (current.characterCount, selected, text)
     }
 
-    func select(_ range: NSRange, last: Int) -> Bool {
+    func select(_ range: NSRange, last: Int) async -> Bool {
         // Chromium reads an offset at the end of a block as the start of the next one, so a selection
         // set to end there takes the break with it. The keyboard extends over the last character instead.
         let reach = input == .typing && Self.read("ChromeAXNodeId", in: field) != nil ? last : 0
-        var selection = CFRange(location: range.location, length: range.length - reach)
+        let short = NSRange(location: range.location, length: range.length - reach)
+        var selection = CFRange(location: short.location, length: short.length)
         guard let value = AXValueCreate(.cfRange, &selection),
               AXUIElementSetAttributeValue(field, kAXSelectedTextRangeAttribute as CFString, value) == .success else {
             return false
         }
         guard reach > 0 else { return true }
+
+        // A key reaches the page by another road and can overtake the selection it extends.
+        let deadline = ContinuousClock.now + .milliseconds(650)
+        while snapshot(in: NSRange())?.selection != short {
+            guard !Task.isCancelled, ContinuousClock.now < deadline else { return false }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
 
         guard CGPreflightPostEventAccess(), NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
               let source = CGEventSource(stateID: .privateState) else { return false }
@@ -462,7 +470,7 @@ struct Destination: DraftField {
 protocol DraftField {
     func snapshot(in range: NSRange) -> (count: Int?, selection: NSRange?, text: String?)?
     /// Selects `range`, whose last character is `last` UTF-16 units long.
-    func select(_ range: NSRange, last: Int) -> Bool
+    func select(_ range: NSRange, last: Int) async -> Bool
     func replaceSelection(with text: String) -> AXError
 }
 
@@ -481,7 +489,9 @@ extension DraftField {
                 let begin = caret.location - length
                 let nearby = NSRange(location: begin, length: min(length + 32, count - begin))
                 guard let current = snapshot(in: nearby) else { return nil }
+                // An edit can arrive between a snapshot's caret and its text, so the caret has to hold still around them.
                 if current.selection == glance.selection, current.count == count,
+                   let after = snapshot(in: NSRange()), after.selection == glance.selection, after.count == count,
                    let found = (current.text as NSString?)?.range(of: text, options: .literal), found.location != NSNotFound {
                     return (begin, count - length, found.location)
                 }
@@ -545,7 +555,7 @@ final class LiveDraft {
 
     private func selectSuffix(_ length: Int) async -> Bool {
         let range = NSRange(location: filled.start + text.utf16.count - length, length: length)
-        guard field.select(range, last: text.last?.utf16.count ?? 0) else { return false }
+        guard await field.select(range, last: text.last?.utf16.count ?? 0) else { return false }
         return await matches(text, selecting: length, afterEdit: true)
     }
 
