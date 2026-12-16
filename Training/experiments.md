@@ -2,13 +2,13 @@
 
 [Run the Mac engine](../README.md#transcribe-a-wav) · [Download the weights](https://huggingface.co/alphaXiv/localflow) · [Repeat on your own recordings](README.md)
 
-**What helped.** Adding background sound during training improved Qwen on a simulated noise test for this speaker. A second model helped on the same speaker but sometimes hurt on public speech. These findings guided the LocalFlow Mac app. They don’t establish an accuracy gain for a new speaker. The private recordings and transcripts are excluded, so the exact historical scores cannot be rerun from this release.
+Qwen proposes up to four transcripts. Whisper scores them against the audio to help choose the final wording. We adapted both models to one speaker’s English dictation. The recordings and transcripts are private. You can repeat the procedure on your own voice or [evaluate the released models on public recordings](README.md#run-a-public-comparison).
 
 **Measure your starting point.** Set aside complete recording sessions for the final evaluation. Include quiet speech, background noise and silence. Track how often silence produces text separately because those clips have no reference words.
 
 ## The released models
 
-Qwen proposes up to four transcripts and Whisper scores them against the audio. Both learned from one speaker’s English dictation in clips up to 30 seconds long. Of 2,786 training examples, 87 had empty targets, including 12 generated clips of all-zero samples. Another 142 examples served as validation data.
+The original study used 2,786 training examples including synthetic silence, 142 validation examples and 204 evaluation clips. We reused the evaluation set during development, so the findings below cannot predict accuracy for a new speaker.
 
 [Whisper Turbo](https://huggingface.co/openai/whisper-large-v3-turbo) and [Parakeet](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) corrected draft transcripts only where both agreed on an edit. A separate step removed common fillers. If you have human-reviewed transcripts, use them directly.
 
@@ -17,9 +17,9 @@ Both models used rank-32 [low-rank adaptation (LoRA)](https://www.alphaxiv.org/p
 | Setting | [Qwen3-ASR-1.7B](https://huggingface.co/Qwen/Qwen3-ASR-1.7B-hf) | Whisper large-v3-turbo |
 | --- | --- | --- |
 | Peak learning rate | 0.0002 | 0.0003 |
-| Optimizer updates per independent training run | 522 of a 696-step cosine schedule | 348 with linear decay |
+| Training budget per run | 3 epochs of a 4-epoch cosine schedule | 2 epochs with linear decay |
 | Chance of adding background sound | 50% | 30% |
-| [Weight averaging](https://www.alphaxiv.org/pdf/2203.05482) | We used validation loss to select four of six training runs. We averaged each pair (3, 4) and (6, 7), then averaged the two checkpoints. | Seeds 0, 1 and 2 contributed equally. |
+| [Weight averaging](https://www.alphaxiv.org/pdf/2203.05482) | Of six runs, we kept four based on validation loss. We averaged runs with random seeds 3 and 4, then 6 and 7, then averaged the two checkpoints. | Seeds 0, 1 and 2 contributed equally. |
 
 Whisper learned to score each clip with one second of trailing padding, capped at 30 seconds. LocalFlow uses this window when Qwen’s candidates differ in wording. It adds the two models’ mean log probabilities per token. A candidate replaces Qwen’s first choice only if its combined score is more than 0.05 log-probability units higher. The app uses 8-bit weights for Qwen’s language model and 16-bit floating point for Whisper.
 
@@ -27,31 +27,23 @@ The historical training jobs ran on an NVIDIA RTX PRO 6000 Blackwell Server Edit
 
 ## Offline comparisons
 
-The evaluation set had 204 reviewed clips from the training speaker, with 5,545 reference words. We deliberately included 59 hard clips and 11 editing cases alongside 134 random clips. We reused it throughout tuning. Treat the numbers as development measurements. The streaming app uses different numerical precision and additional silence checks. These point estimates do not include uncertainty intervals. Small changes can be a few words.
+We report only the direction of changes on private dictation. All error counts below come from public recordings.
 
-Word error rate (WER) counts substitutions, deletions and insertions per 100 reference words after [Whisper English normalization](https://github.com/openai/whisper/blob/main/whisper/normalizers/english.py). Lower is better. Greedy decoding takes the highest-scoring token at each step. Beam search keeps several candidate sequences open.
+### Private dictation from one speaker
 
-| Qwen alone, greedy decoding | Dictation WER | Synthetic stress test WER |
-| --- | ---: | ---: |
-| Original model | 3.55% | 49.44% |
-| Fine-tuned without added noise | 2.36% | 43.47% |
-| Fine-tuned with noise 50% of the time | 2.20% | 30.56% |
-| Fine-tuned with noise 80% of the time | 2.33% | 30.80% |
+**Background sound.** Qwen made fewer word errors when we mixed background sound into half the training examples than when we used no added noise or mixed it into 80%. We saw this on ordinary dictation and in a stress test that simulated whispers, fan noise or both. The stress test reused training noise, and the number of averaged runs varied between settings. Try unfamiliar sounds when checking whether the gain transfers.
 
-The fine-tuning trials used seeds 0–2. Validation loss selected two runs without noise and all three with noise for averaging, so this comparison also varies the number of runs. The stress test made three versions of each of 201 speech clips by simulating whispering, adding fan noise, or doing both. The test reused training noise samples, which may overstate the benefit on unfamiliar sounds. The 80% setting scored slightly worse than 50% on both tests.
+**Label quality.** Qwen made fewer errors with edits that Whisper and Parakeet both proposed than with the original draft labels. Check [proposed edits](models/README.md#optional-correction-for-rough-dictation) by ear before using them. Both recognizers can make the same mistake.
 
-**Label quality.** In a separate four-beam comparison with seeds 6–8, Qwen trained on draft labels scored 2.49% WER. Training with the agreed edits gave 2.29%.
+**Choosing a transcript.** On our private development set, we compared three ways to choose from the same four Qwen candidates. Qwen with the adapted Whisper model made fewer errors than Qwen alone or Qwen with stock Whisper. A second model can only choose among the candidates it sees. If every candidate misses a name, rescoring cannot recover it.
 
-**Rescoring.** We compared ways of choosing between the same four Qwen candidates on the 195 clips with saved candidate lists. This subset contains 4,662 reference words. Here Qwen’s first choice means the top result of four-beam search on the averaged checkpoint. This differs from greedy decoding above, and the two sets have different denominators.
+### Public recordings
 
-| Choice on the same 195 clips | Word errors | WER |
-| --- | ---: | ---: |
-| First choice of the averaged Qwen model | 102 | 2.19% |
-| With stock Whisper Turbo | 96 | 2.06% |
-| With adapted Whisper Turbo | 85 | 1.82% |
-| Two repeats with other Whisper seeds | 88 each | 1.89% each |
+Whisper’s effect varied on other voices. We used saved Qwen candidates from [public dictation data](https://huggingface.co/datasets/hey-lemon/streaming-dictation-asr). Compared with Qwen alone, adding the Whisper model trained on private dictation resulted in two more word errors overall. It added two errors on 11 whispered clips and three on nine fan-noise clips, and removed three on 24 quiet clips. The difference is too small to establish an advantage for either method.
 
-Results were mixed on [public dictation data](https://huggingface.co/datasets/hey-lemon/streaming-dictation-asr). Compared with Qwen alone, the adapted scorer added two errors on 11 whispered clips and three on nine fan-noise clips, and removed three on 24 quiet clips. On ten no-speech clips, we counted a failure whenever the selected text contained any normalized word. Stock Whisper failed on nine clips and the adapted scorer on none. The [public comparison](README.md#run-a-public-comparison) runs the Mac engine on these clips and reports Qwen and final results from the same candidate lists.
+On ten public no-speech clips, we counted a failure whenever the selected text contained any normalized word. Stock Whisper failed on nine clips and the adapted scorer on none.
+
+The [public comparison](README.md#run-a-public-comparison) generates fresh candidates for these recordings and reports word errors before and after Whisper checks the alternatives. Fresh candidates can change the outcome. The evaluator uses [Whisper English normalization](https://github.com/openai/whisper/blob/main/whisper/normalizers/english.py).
 
 ## Further reading
 

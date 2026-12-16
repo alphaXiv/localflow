@@ -57,9 +57,9 @@ The app keeps no recording or transcript history. A one-time paste can temporari
 
 ## Adapt to your own voice
 
-The [training walkthrough](Training/README.md) starts with a standalone Mac overlay for recording and reviewing phrases. It holds out whole sessions, trains on a Linux NVIDIA GPU and exports the models back to the Mac. Three sessions suffice for a smoke test. The original study used 2,786 training examples. We haven’t established a minimum useful dataset size.
+The [training walkthrough](Training/README.md) starts with a standalone Mac overlay for recording and reviewing phrases. It holds out whole sessions, trains on a Linux NVIDIA GPU and exports the models back to the Mac. Three sessions suffice for a smoke test. We haven’t established a minimum useful dataset size.
 
-The [research notes](Training/experiments.md) separate two questions. How much did adding background sound help Qwen, and when did Whisper pick a better transcript? Both comparisons used private development data from one speaker. Results varied on public recordings.
+The [research notes](Training/experiments.md) explain why we added background sound during training, how we checked draft labels and when Whisper helped choose a transcript. They separate lessons from one speaker’s private dictation from results on public recordings.
 
 ## Test and license
 

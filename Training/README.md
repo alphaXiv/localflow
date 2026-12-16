@@ -2,7 +2,7 @@
 
 LocalFlow transcribes English speech on a Mac. Qwen proposes up to four transcripts. Whisper listens to the same audio and helps choose between them. Compare the unmodified pair with a pair adapted to your voice, or [try the released pair on public recordings](#run-a-public-comparison).
 
-The [experiment notes](experiments.md) explain which changes helped in the original runs and where they failed. This recipe uses your recordings and your labels. It can reproduce the procedure on a new dataset. It cannot regenerate the published weights or the original speaker’s scores.
+The [experiment notes](experiments.md) explain which changes helped in the original runs and where they failed. This recipe uses your recordings and your labels. It can reproduce the procedure on a new dataset. The original recordings are private, so your weights and scores will differ.
 
 You need an Apple silicon Mac for export and evaluation, a Linux machine with a BF16-capable NVIDIA GPU for training, and [uv](https://docs.astral.sh/uv/getting-started/installation/) on both. Unzip the same [source archive](https://github.com/alphaXiv/localflow/archive/refs/heads/main.zip) on both machines. Start each command in the repository root. With only a Mac, you can still collect data and compare the two untouched models with the released pair. See the [original hardware and training times](experiments.md#the-released-models) for context.
 
@@ -14,7 +14,7 @@ Run the [capture overlay](capture/README.md) on the Mac with Swift 6 installed.
 Training/capture/run.sh
 ```
 
-Record one phrase, play it back and type a verbatim transcript. Only **Save clip** keeps a pair. Quit and reopen the overlay between sessions. Record at least three sessions with different phrases. Three short sessions can check the file formats and commands. A few clips cannot establish an accuracy gain, and the 12 silence examples added during training can dominate a tiny dataset. The original training set had 2,786 examples including those 12. We don’t know the smallest dataset that will improve your own results.
+Record one phrase, play it back and type a verbatim transcript. Only **Save clip** keeps a pair. Quit and reopen the overlay between sessions. Record at least three sessions with different phrases. Three short sessions can check the file formats and commands. A few clips cannot establish an accuracy gain, and the 12 silence examples added during training can dominate a tiny dataset. We don’t know the smallest dataset that will improve your own results.
 
 The overlay keeps `~/LocalFlowData/manifest.jsonl` and `audio/` outside the repository. Keep that folder private. To import your own recordings, use one JSON object per line with a unique clip ID and a shared session ID for clips recorded together.
 
@@ -92,7 +92,7 @@ done
 
 Expect four JSON results in order, with `clips` equal to 24 for quiet speech, 11 for whispered speech, 9 for fan noise and 10 for silence. Each compares Qwen’s first choice (`qwen`) with the result after Whisper checks the alternatives (`final`). A lower `word_error_percent` means fewer errors per 100 reference words. The last result has `"reference_words": 0` and `"word_error_percent": null`. For silence, fewer clips with any transcript (`silence_with_text`) is better. Pass `--models base` or `--models models` to evaluate your exports.
 
-Compare the scores within each group. In the [original public comparison](experiments.md#offline-comparisons), Whisper removed three errors on quiet speech but added two on whispers and three under fan noise. A higher final error rate on a group can reflect the choice of transcript. The Mac engine generates fresh candidates, so the exact counts can differ. Keep the included attribution with any copies of the data. The authors released it under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+Compare the scores within each group. The [earlier public comparison](experiments.md#public-recordings) used saved candidates. The Mac engine generates fresh candidates, so the counts can differ. Keep the included attribution with any copies of the data. The authors released it under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
 ## Use your models in the app
 
