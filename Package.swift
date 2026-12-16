@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "LocalFlow",
-    platforms: [.macOS("26.2")],
+    platforms: [.macOS(.v15)],
     products: [.executable(name: "LocalFlow", targets: ["LocalFlowApp"])],
     targets: [
         .target(name: "LocalFlow"),

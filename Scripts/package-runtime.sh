@@ -5,7 +5,9 @@ destination=${1:?Usage: Scripts/package-runtime.sh DESTINATION}
 engine=Engine/recognize.py
 
 if [[ -z ${LOCALFLOW_PYTHON:-} ]]; then
-    uv sync --script "$engine" --locked --managed-python --no-install-package torch
+    # MLX ships a build per macOS release. Bundle the one for the oldest system the app runs on.
+    MACOSX_DEPLOYMENT_TARGET=$(plutil -extract LSMinimumSystemVersion raw Info.plist) \
+        uv sync --script "$engine" --locked --managed-python --no-install-package torch --python-platform aarch64-apple-darwin
     LOCALFLOW_PYTHON=$(uv python find --script "$engine")
 fi
 

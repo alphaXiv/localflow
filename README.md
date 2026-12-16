@@ -6,7 +6,7 @@ English dictation on Apple silicon. LocalFlow types a draft as you speak and cor
 
 ## Transcribe a WAV
 
-Use an Apple silicon Mac with macOS 26.2 or later and [uv](https://docs.astral.sh/uv/getting-started/installation/). [Download the source](https://github.com/alphaXiv/localflow/archive/refs/heads/main.zip), unzip it and open Terminal in the folder containing this README. Replace `sample.wav` with a path to an English speech recording. For a first check, use a short mono WAV with 16-bit PCM samples at 16 kHz.
+Use an Apple silicon Mac with macOS 15 or later and [uv](https://docs.astral.sh/uv/getting-started/installation/). [Download the source](https://github.com/alphaXiv/localflow/archive/refs/heads/main.zip), unzip it and open Terminal in the folder containing this README. Replace `sample.wav` with a path to an English speech recording. For a first check, use a short mono WAV with 16-bit PCM samples at 16 kHz.
 
 ```sh
 uv run --locked Engine/recognize.py --file sample.wav
@@ -22,7 +22,7 @@ uv run --locked Engine/recognize.py /path/to/models --file sample.wav
 
 ## Build the menu bar app
 
-Use the same unzipped folder as above. Install Xcode with Swift 6, then check `xcodebuild -version` and `swift --version`. We tested Xcode 27.0 and Swift 6.4. The build script signs the app locally for your Mac. The bundled MLX runtime requires macOS 26.2 or newer. We haven’t tested older Xcode versions.
+Use the same unzipped folder as above. Install Xcode with Swift 6, then check `xcodebuild -version` and `swift --version`. We tested Xcode 27.0 and Swift 6.4. The build script signs the app locally for your Mac. The app and its bundled MLX runtime require macOS 15 or newer. We haven’t tested older Xcode versions.
 
 **If you already ran the WAV command**, you can reuse its verified cache. This makes a larger app and avoids another 4.08 GB download.
 

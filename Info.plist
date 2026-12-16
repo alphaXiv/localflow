@@ -9,7 +9,7 @@
     <key>CFBundleShortVersionString</key><string>0.1.0</string>
     <key>CFBundleVersion</key><string>18</string>
     <key>CFBundleIconFile</key><string>LocalFlow</string>
-    <key>LSMinimumSystemVersion</key><string>26.2</string>
+    <key>LSMinimumSystemVersion</key><string>15.0</string>
     <key>LocalFlowModelRepo</key><string>alphaXiv/localflow</string>
     <key>LocalFlowModelRevision</key><string>aea88dd879465cc3b5037e99779f1c27a0e3c740</string>
     <key>LSUIElement</key><true/>
