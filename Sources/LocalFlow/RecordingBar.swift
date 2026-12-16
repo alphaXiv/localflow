@@ -15,7 +15,13 @@ final class RecordingBar: NSPanel {
         willSet { caption?.orderOut(nil) }
     }
     private let indicator = DictationIndicator()
-    private var target: Destination?
+    private var releaseLayout: (() -> Void)?
+    private var target: Destination? {
+        didSet {
+            releaseLayout?()
+            releaseLayout = target?.requestTextLayout()
+        }
+    }
     private var guides: NSPanel?
     private var motion: OverlayMotion?
     private var displayLink: CADisplayLink?
@@ -47,9 +53,8 @@ final class RecordingBar: NSPanel {
         let start = edge.frame(for: edge.capsuleSize(length: 72), in: display.visibleFrame)
         show(capsule, label: "Listening", action: .appear, start: start,
              to: OverlayPose(frame: frame, controls: handsFree ? 1 : 0))
-        self.target = target
         indicator.mark.acceptedAt = nil
-        followDraft()
+        followDraft(at: target)
     }
 
     func meter(_ level: CGFloat) {
@@ -67,12 +72,14 @@ final class RecordingBar: NSPanel {
         }
     }
 
-    func followDraft() {
+    func followDraft(at editor: Destination? = nil) {
+        if let editor { target = editor }
         guard !ignoresMouseEvents, guides == nil, motion?.action != .dock,
               contentView is RecordingCapsule else { return }
         let location: NSRect
         if let caret = target?.trailingCaret,
-           let rect = DictationIndicator.frame(after: caret, screens: NSScreen.screens.map(\.visibleFrame)) {
+           let rect = DictationIndicator.frame(after: caret.bounds, atEnd: caret.atEnd,
+                                               screens: NSScreen.screens.map(\.visibleFrame)) {
             location = rect
         } else {
             let center: NSPoint
@@ -331,10 +338,11 @@ final class DraftCaption: NSPanel {
 
     var indicatorCenter: NSPoint {
         let end = label.frame.minX + min(label.frame.width, label.intrinsicContentSize.width)
-        return NSPoint(x: frame.minX + end + 14, y: frame.midY + 1)
+        return NSPoint(x: frame.minX + end + 18, y: frame.midY + 1)
     }
 
     func update(_ text: String) {
+        label.setAccessibilityValue(text)
         var tail = text.suffix(100)
         while true {
             label.stringValue = tail.startIndex == text.startIndex ? String(tail) : "… " + tail
@@ -344,15 +352,19 @@ final class DraftCaption: NSPanel {
         }
     }
 
-    func present(beside bar: RecordingBar, edge: RecordingEdge) {
-        guard !isVisible, let area = bar.screen?.visibleFrame else { return }
-        var origin = NSPoint(x: bar.frame.midX - frame.width / 2, y: bar.frame.midY - frame.height / 2)
-        switch edge {
-        case .bottom: origin.y = bar.frame.maxY + 10
-        case .left: origin.x = bar.frame.maxX + 10
-        case .right: origin.x = bar.frame.minX - 10 - frame.width
+    func origin(beside bar: NSRect, edge: RecordingEdge, in area: NSRect) -> NSPoint? {
+        var point = NSPoint(x: bar.maxX + 10, y: bar.midY - frame.height / 2)
+        if edge == .right {
+            point.x = bar.minX - 10 - frame.width
+        } else if edge == .bottom, point.x + frame.width > area.maxX {
+            point = NSPoint(x: bar.midX - frame.width / 2, y: bar.maxY + 10)
         }
-        guard area.contains(NSRect(origin: origin, size: frame.size)) else { return }
+        return area.contains(NSRect(origin: point, size: frame.size)) ? point : nil
+    }
+
+    func present(beside bar: RecordingBar, edge: RecordingEdge) {
+        guard !isVisible, let area = bar.screen?.visibleFrame,
+              let origin = origin(beside: bar.frame, edge: edge, in: area) else { return }
         setFrameOrigin(origin)
         level = bar.level
         collectionBehavior = bar.collectionBehavior

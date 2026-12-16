@@ -25,12 +25,12 @@ final class DictationIndicator: NSPanel {
 
     required init?(coder: NSCoder) { nil }
 
-    static func frame(after caret: NSRect, screens: [NSRect]) -> NSRect? {
-        // Leave the previous line clear in tightly spaced editors.
+    static func frame(after caret: NSRect, atEnd: Bool = true, screens: [NSRect]) -> NSRect? {
         let side = min(size, max(18, 2 * floor(caret.height * 0.6)))
         let lift = min(2, max(0.5, (caret.height - 16) / 2))
-        let rect = NSRect(x: caret.maxX.rounded() + 2, y: floor(caret.midY + lift) - side / 2,
-                          width: side, height: side)
+        let x = caret.maxX.rounded() + (atEnd ? 2 : -side / 2)
+        let y = atEnd ? floor(caret.midY + lift) - side / 2 : ceil(caret.maxY) + 2
+        let rect = NSRect(x: x, y: y, width: side, height: side)
         guard screens.contains(where: { $0.contains(caret) && $0.contains(rect) }) else { return nil }
         return rect
     }

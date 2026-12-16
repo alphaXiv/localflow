@@ -33,17 +33,32 @@ struct Destination: DraftField {
         return AXUIElementIsAttributeSettable(field, name as CFString, &result) == .success && result.boolValue
     }
 
-    static func focused() -> Destination? {
+    static func windowAwaitingFocus() -> AXUIElement? {
+        guard AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
+              let owner = NSWorkspace.shared.frontmostApplication,
+              owner.processIdentifier != getpid() else { return nil }
+        let app = AXUIElementCreateApplication(owner.processIdentifier)
+        AXUIElementSetMessagingTimeout(app, 0.2)
+        var focus: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &focus) == .noValue,
+              let value = read(kAXFocusedWindowAttribute, in: app),
+              CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        return (value as! AXUIElement)
+    }
+
+    static func focused(in window: AXUIElement? = nil) -> Destination? {
         guard AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
               let owner = NSWorkspace.shared.frontmostApplication,
               owner.processIdentifier != getpid() else { return nil }
         let pid = owner.processIdentifier
-        let destination = resolve(pid: pid, bundleID: owner.bundleIdentifier, canSet: writable, read: read)
+        let destination = resolve(pid: pid, bundleID: owner.bundleIdentifier, in: window,
+                                  canSet: writable, read: read)
         guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return nil }
         return destination
     }
 
-    static func resolve(pid: pid_t, bundleID: String? = nil, canSet: (String, AXUIElement) -> Bool,
+    static func resolve(pid: pid_t, bundleID: String? = nil, in originalWindow: AXUIElement? = nil,
+                        canSet: (String, AXUIElement) -> Bool,
                         read: (String, AXUIElement) -> CFTypeRef?) -> Destination? {
         func element(_ name: String, in parent: AXUIElement) -> AXUIElement? {
             guard let ref = read(name, parent), CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }
@@ -128,17 +143,22 @@ struct Destination: DraftField {
 
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.2)
+        if let originalWindow, element(kAXFocusedWindowAttribute, in: app) != originalWindow { return nil }
+
         let manual = "AXManualAccessibility"
         if read(manual, app) as? Bool == false {
             AXUIElementSetAttributeValue(app, manual as CFString, kCFBooleanTrue)
         }
 
-        if let field = element(kAXFocusedUIElementAttribute, in: app), let direct = editor(for: field) {
+        if let field = element(kAXFocusedUIElementAttribute, in: app),
+           originalWindow == nil || element(kAXWindowAttribute, in: field) == originalWindow,
+           let direct = editor(for: field) {
             return direct
         }
 
         // Web content can belong to another process. Only accept a focus tied to the front window.
-        guard let window = element(kAXFocusedWindowAttribute, in: app) else { return nil }
+        guard let window = element(kAXFocusedWindowAttribute, in: app),
+              originalWindow == nil || originalWindow == window else { return nil }
         for root in [AXUIElementCreateSystemWide(), window] {
             guard let field = element(kAXFocusedUIElementAttribute, in: root),
                   let owner = element(kAXWindowAttribute, in: field), CFEqual(owner, window),
@@ -171,27 +191,57 @@ struct Destination: DraftField {
         return current.selection == nil && characterCount == 0
     }
 
-    var trailingCaret: NSRect? {
-        guard !secure, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+    func requestTextLayout() -> (() -> Void)? {
+        guard input == .typing, Self.read("AXSelectedTextMarkerRange", in: field) != nil,
+              trailingCaret == nil else { return nil }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.2)
+        let key = "AXEnhancedUserInterface"
+        guard Self.read(key, in: app) as? Bool != true else { return nil }
+
+        // Chromium defers layout by two seconds and restarts the timer on every request.
+        AXUIElementSetAttributeValue(app, key as CFString, kCFBooleanTrue)
+        return { AXUIElementSetAttributeValue(app, key as CFString, kCFBooleanFalse) }
+    }
+
+    var trailingCaret: (bounds: NSRect, atEnd: Bool)? {
+        guard !secure, !IsSecureEventInputEnabled(), NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
               let primary = NSScreen.screens.first else { return nil }
 
         let attributes = [kAXFocusedAttribute, kAXSelectedTextRangeAttribute, kAXNumberOfCharactersAttribute]
         var values: CFArray?
         guard AXUIElementCopyMultipleAttributeValues(field, attributes as CFArray, [], &values) == .success,
               let fields = values as? [AnyObject], fields.count == attributes.count, fields[0] as? Bool == true,
-              let selection = Self.selectedRange(fields[1]), selection.length == 0,
-              selection.location == fields[2] as? Int else { return nil }
+              var selection = Self.selectedRange(fields[1]), selection.length == 0 else { return nil }
+        let end = selection.location
+        let count = fields[2] as? Int ?? (Self.read(kAXValueAttribute, in: field) as? String)?.utf16.count
+        let atEnd = end == count
+
+        func bounds(_ attribute: String, _ parameter: CFTypeRef?) -> CGRect? {
+            var value: CFTypeRef?
+            var rect = CGRect.zero
+            guard let parameter,
+                  AXUIElementCopyParameterizedAttributeValue(field, attribute as CFString, parameter, &value) == .success,
+                  let value, CFGetTypeID(value) == AXValueGetTypeID(),
+                  AXValueGetValue(value as! AXValue, .cgRect, &rect), (4...160).contains(rect.height) else { return nil }
+            return rect
+        }
 
         // TextKit can report an empty range a full line above its insertion point.
-        let end = selection.location
-        var range = end > 0 ? CFRange(location: end - 1, length: 1) : selection
-        var value: CFTypeRef?
-        var rect = CGRect.zero
-        guard let parameter = AXValueCreate(.cfRange, &range),
-              AXUIElementCopyParameterizedAttributeValue(field, kAXBoundsForRangeParameterizedAttribute as CFString,
-                                                         parameter, &value) == .success,
-              let value, CFGetTypeID(value) == AXValueGetTypeID(),
-              AXValueGetValue(value as! AXValue, .cgRect, &rect), (4...160).contains(rect.height) else { return nil }
+        var previous = end > 0 ? CFRange(location: end - 1, length: 1) : selection
+        let range = kAXBoundsForRangeParameterizedAttribute
+        var result = bounds(range, AXValueCreate(.cfRange, &previous))
+        if result == nil, end > 0 {
+            result = bounds(range, AXValueCreate(.cfRange, &selection))
+        }
+        if result == nil, let marker = Self.read("AXSelectedTextMarkerRange", in: field),
+           let rect = bounds("AXBoundsForTextMarkerRange", marker), rect.width <= 2 {
+            result = rect
+        }
+        if result == nil, input == .typing, end > 0, atEnd {
+            result = singleLineEnd(length: end)
+        }
+        guard var rect = result else { return nil }
 
         var top = CGPoint.zero
         if end == 0, let origin = Self.read(kAXPositionAttribute, in: field),
@@ -200,7 +250,34 @@ struct Destination: DraftField {
             rect.origin.y += rect.height
         }
         rect.origin.y = primary.frame.maxY - rect.maxY
-        return rect
+        return (rect, atEnd)
+    }
+
+    // A browser can expose the rendered line before it exposes character positions.
+    private func singleLineEnd(length: Int) -> CGRect? {
+        var node = field
+        for _ in 0..<4 {
+            var count = 0
+            guard AXUIElementGetAttributeValueCount(node, kAXChildrenAttribute as CFString, &count) == .success,
+                  count == 1, let child = (Self.read(kAXChildrenAttribute, in: node) as? [AXUIElement])?.first,
+                  let role = Self.read(kAXRoleAttribute, in: child) as? String else { return nil }
+            if role == kAXGroupRole || role == "AXParagraph" {
+                node = child
+                continue
+            }
+
+            var position = CGPoint.zero
+            var size = CGSize.zero
+            guard role == kAXStaticTextRole, let text = Self.read(kAXValueAttribute, in: child) as? String,
+                  text.utf16.count == length, !text.contains("\n"),
+                  let origin = Self.read(kAXPositionAttribute, in: child), CFGetTypeID(origin) == AXValueGetTypeID(),
+                  AXValueGetValue(origin as! AXValue, .cgPoint, &position),
+                  let extent = Self.read(kAXSizeAttribute, in: child), CFGetTypeID(extent) == AXValueGetTypeID(),
+                  AXValueGetValue(extent as! AXValue, .cgSize, &size), size.width > 0,
+                  (8...28).contains(size.height) else { return nil }
+            return CGRect(x: position.x + size.width, y: position.y, width: 0, height: size.height)
+        }
+        return nil
     }
 
     func makeDraft() -> LiveDraft? {

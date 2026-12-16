@@ -168,6 +168,30 @@ final class DictationTests: XCTestCase {
     }
 
     @MainActor
+    func testDelayedFocusCannotMoveToAnotherWindow() {
+        let app = AXUIElementCreateApplication(getpid())
+        let editor = AXUIElementCreateApplication(123456)
+        let original = AXUIElementCreateApplication(123457)
+        let other = AXUIElementCreateApplication(123458)
+
+        func resolve(active: AXUIElement, owner: AXUIElement) -> Destination? {
+            Destination.resolve(pid: getpid(), in: original, canSet: { _, _ in true }) { key, element in
+                switch (key, element) {
+                case (kAXFocusedWindowAttribute, app): return active
+                case (kAXFocusedUIElementAttribute, app): return editor
+                case (kAXWindowAttribute, editor): return owner
+                case (kAXRoleAttribute, editor): return kAXTextAreaRole as CFString
+                default: return nil
+                }
+            }
+        }
+
+        XCTAssertNotNil(resolve(active: original, owner: original))
+        XCTAssertNil(resolve(active: other, owner: other))
+        XCTAssertNil(resolve(active: original, owner: other))
+    }
+
+    @MainActor
     func testFocusInsideWebEditorUsesItsEditableAncestor() {
         let app = AXUIElementCreateApplication(getpid())
         let child = AXUIElementCreateApplication(123456)

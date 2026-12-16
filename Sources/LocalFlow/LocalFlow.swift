@@ -70,6 +70,7 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
     package func applicationWillTerminate(_ notification: Notification) {
         if permissionSetup { detachSettings() } else { closeSettings() }
         if settings.state == .recording { cancel() }
+        if settings.state == .transcribing { bar.hide() }
         listener.stop()
         FnKey.reserve(false)
     }
@@ -323,6 +324,18 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settings.state = .recording
         mic.start(uid: settings.options.microphoneUID)
         bar.listen(handsFree: handsFree, at: take.draft == nil ? nil : target)
+
+        // A newly activated editor can publish its focus after the microphone starts.
+        if target == nil, let window = Destination.windowAwaitingFocus() {
+            Task {
+                try? await Task.sleep(for: .milliseconds(150))
+                guard dictation === take, settings.state == .recording, take.lastUpdate == 0,
+                      let target = Destination.focused(in: window), let draft = target.makeDraft() else { return }
+                take.target = target
+                take.draft = draft
+                bar.followDraft(at: target)
+            }
+        }
     }
 
     private func preview(_ take: Dictation, count: Int, level: CGFloat) {
@@ -455,8 +468,8 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
 @MainActor
 private final class Dictation {
     let mic: Microphone
-    let target: Destination?
-    let draft: LiveDraft?
+    var target: Destination?
+    var draft: LiveDraft?
     var rolling = RollingPreview()
     var lastUpdate = 0
     var lastVoice = -12_000

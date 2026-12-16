@@ -70,6 +70,31 @@ final class RecordingBarTests: XCTestCase {
     }
 
     @MainActor
+    func testIndicatorClearsTheFollowingTextWhenDictatingInTheMiddle() throws {
+        let screen = NSRect(x: 0, y: 0, width: 800, height: 600)
+        let caret = NSRect(x: 230, y: 360, width: 0, height: 20)
+        let rect = try XCTUnwrap(DictationIndicator.frame(after: caret, atEnd: false, screens: [screen]))
+        XCTAssertEqual(rect.midX, caret.maxX)
+        XCTAssertGreaterThan(rect.minY, caret.maxY)
+    }
+
+    @MainActor
+    func testBottomPreviewSharesTheBarRowUnlessTheDisplayIsTooNarrow() throws {
+        _ = NSApplication.shared
+        let caption = DraftCaption()
+        for width in [720, 1440] {
+            let area = NSRect(x: -width, y: 120, width: width, height: 600)
+            let bar = RecordingEdge.bottom.frame(for: NSSize(width: 102, height: 30), in: area)
+            let origin = try XCTUnwrap(caption.origin(beside: bar, edge: .bottom, in: area))
+            let frame = NSRect(origin: origin, size: caption.frame.size)
+            XCTAssertTrue(area.contains(frame))
+            XCTAssertFalse(frame.intersects(bar))
+            if width == 1440 { XCTAssertEqual(frame.midY, bar.midY) }
+            else { XCTAssertGreaterThan(frame.minY, bar.maxY) }
+        }
+    }
+
+    @MainActor
     func testLongTranscriptCanScrollToLastLine() async throws {
         _ = NSApplication.shared
         let text = String(repeating: "This is a long dictation. ", count: 160) + "Last line."
@@ -215,12 +240,13 @@ final class RecordingBarTests: XCTestCase {
         XCTAssertTrue(caption.ignoresMouseEvents)
         let captionView = try XCTUnwrap(caption.contentView)
         caption.update("I moved the meeting to Thursday")
-        let example = NSView(frame: NSRect(x: 0, y: 0, width: 416, height: 116))
+        let example = NSView(frame: NSRect(x: 0, y: 0, width: 520, height: 70))
         let waveform = RecordingCapsule(mode: .handsFree, edge: .bottom)
         [0.10, 0.23, 0.64, 0.39, 0.82, 0.52, 0.24, 0.45, 0.21, 0.09].forEach { waveform.meter($0) }
         waveform.advance(by: 0.5)
-        waveform.setFrameOrigin(NSPoint(x: example.bounds.midX - waveform.frame.midX, y: 20))
-        captionView.setFrameOrigin(NSPoint(x: 24, y: waveform.frame.maxY + 10))
+        waveform.setFrameOrigin(NSPoint(x: 20, y: 20))
+        let origin = try XCTUnwrap(caption.origin(beside: waveform.frame, edge: .bottom, in: example.bounds))
+        captionView.setFrameOrigin(origin)
         example.addSubview(waveform)
         example.addSubview(captionView)
         let indicator = DictationIndicator()
