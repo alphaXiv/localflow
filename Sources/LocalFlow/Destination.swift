@@ -334,10 +334,27 @@ struct Destination: DraftField {
         return (current.characterCount, selected, text)
     }
 
-    func select(_ range: NSRange) -> Bool {
-        var selection = CFRange(location: range.location, length: range.length)
-        guard let value = AXValueCreate(.cfRange, &selection) else { return false }
-        return AXUIElementSetAttributeValue(field, kAXSelectedTextRangeAttribute as CFString, value) == .success
+    func select(_ range: NSRange, last: Int) -> Bool {
+        // Chromium reads an offset at the end of a block as the start of the next one, so a selection
+        // set to end there takes the break with it. The keyboard extends over the last character instead.
+        let reach = input == .typing && Self.read("ChromeAXNodeId", in: field) != nil ? last : 0
+        var selection = CFRange(location: range.location, length: range.length - reach)
+        guard let value = AXValueCreate(.cfRange, &selection),
+              AXUIElementSetAttributeValue(field, kAXSelectedTextRangeAttribute as CFString, value) == .success else {
+            return false
+        }
+        guard reach > 0 else { return true }
+
+        guard CGPreflightPostEventAccess(), NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+              let source = CGEventSource(stateID: .privateState) else { return false }
+        for down in [true, false] {
+            guard let event = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_RightArrow), keyDown: down) else {
+                return false
+            }
+            event.flags = .maskShift
+            event.postToPid(pid)
+        }
+        return true
     }
 
     func replaceSelection(with text: String) -> AXError {
@@ -437,7 +454,8 @@ struct Destination: DraftField {
 @MainActor
 protocol DraftField {
     func snapshot(in range: NSRange) -> (count: Int?, selection: NSRange?, text: String?)?
-    func select(_ range: NSRange) -> Bool
+    /// Selects `range`, whose last character is `last` UTF-16 units long.
+    func select(_ range: NSRange, last: Int) -> Bool
     func replaceSelection(with text: String) -> AXError
 }
 
@@ -520,7 +538,7 @@ final class LiveDraft {
 
     private func selectSuffix(_ length: Int) async -> Bool {
         let range = NSRange(location: filled.start + text.utf16.count - length, length: length)
-        guard field.select(range) else { return false }
+        guard field.select(range, last: text.last?.utf16.count ?? 0) else { return false }
         return await matches(text, selecting: length, afterEdit: true)
     }
 

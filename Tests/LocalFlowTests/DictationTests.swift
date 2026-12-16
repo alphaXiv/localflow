@@ -686,7 +686,7 @@ private final class DraftTextView: NSTextView, DraftField {
         return (accessibilityNumberOfCharacters(), selection, text)
     }
 
-    func select(_ range: NSRange) -> Bool {
+    func select(_ range: NSRange, last: Int) -> Bool {
         setAccessibilitySelectedTextRange(range)
         publishing = onDelayedRead != nil
         return true
@@ -725,7 +725,7 @@ private final class WebEditor: DraftField {
         return (value.length, NSRange(location: origin + selected.location, length: selected.length), text)
     }
 
-    func select(_ range: NSRange) -> Bool {
+    func select(_ range: NSRange, last: Int) -> Bool {
         selected = NSRange(location: range.location - origin, length: range.length)
         return true
     }
