@@ -41,8 +41,8 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.delegate = self
         status.menu = menu
 
-        bar.onFinish = { [weak self] in self?.finish() }
-        bar.onCancel = { [weak self] in self?.cancel() }
+        bar.indicator.onFinish = { [weak self] in self?.finish() }
+        bar.indicator.onCancel = { [weak self] in self?.cancel() }
         listener.toggle = settings.options.toggle
         listener.hold = settings.options.hold
         listener.onAction = { [weak self] action in self?.handle(action) }
@@ -363,11 +363,7 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let text = settings.options.lowercase ? next.lowercased() : next
         let inserted = await take.draft?.update(text)
         guard dictation === take else { return }
-        if inserted == true {
-            bar.followDraft()
-        } else {
-            bar.preview(text)
-        }
+        bar.draft(text, typed: inserted == true)
     }
 
     @objc private func cancel() {
@@ -378,7 +374,7 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else if settings.state == .transcribing {
             settings.state = .discarding
         }
-        bar.hide()
+        bar.cancel()
         discardDraft(dictation?.draft)
         dictation = nil
     }
@@ -448,7 +444,7 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let updated = await draft.update(text)
             guard dictation === take else { return }
             if updated {
-                bar.hide()
+                bar.done()
             } else {
                 bar.offer(text, reason: "Your field may still contain a draft. Check it before pasting the full transcript.")
             }
@@ -458,7 +454,7 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let delivery = await target.insert(text, pasteOnly: take.draft?.state == .preview)
         guard settings.state == .transcribing else { return }
         switch delivery {
-        case .inserted, .posted: bar.hide()
+        case .inserted, .posted: bar.done()
         case .changed: bar.offer(text, reason: "Couldn’t verify the cursor. Copy your text to keep it.")
         case .unconfirmed: bar.offer(text, reason: "Check your document before pasting again.")
         }

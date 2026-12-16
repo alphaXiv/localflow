@@ -48,8 +48,8 @@ To bundle models you already have, run `LOCALFLOW_MODELS=/path/to/models Scripts
 
 Click in an empty TextEdit document. Tap your hands-free key to start and tap it again to finish, or hold the push-to-talk key while speaking. The key menus unlock with Input Monitoring. You can assign the microphone key as **F5 · Dictation**. With **Fn** assigned, you can pause the Mac’s system-wide Fn action to prevent the emoji picker. LocalFlow restores it when you unassign Fn or quit normally. After a force quit, reopen LocalFlow and quit normally.
 
-- **Words in the field** are real edits. The receiving app can save them or send them if you press Return. Wait for the bar to disappear and check names, numbers and negations before sending. Leave the cursor in place so LocalFlow can correct the draft.
-- **Preview beside the waveform** is read-only. This can happen when text is selected or the editor can’t be updated safely. When you finish, LocalFlow checks the selection before pasting. If it can’t verify the field, use the transcript card.
+- **Words in the field** are real edits. The receiving app can save them or send them if you press Return. Wait until the red marker after your words turns into a green check mark, then check names, numbers and negations before sending. Leave the cursor in place so LocalFlow can correct the draft.
+- **Words on a card** at the bottom of the screen are a read-only preview. This happens when no field is focused, text is selected or the editor can’t be updated safely. When you finish, LocalFlow checks the selection before pasting. If it can’t paste, the card stays so you can copy the transcript.
 - **Moving the cursor, switching fields or editing a draft** can leave partial text in place. Check the original field before pasting. To replace the draft, copy the final transcript from the card, select the draft and paste over it.
 - **Esc** cancels dictation. LocalFlow removes its draft only if it can still verify the field, cursor and draft.
 
