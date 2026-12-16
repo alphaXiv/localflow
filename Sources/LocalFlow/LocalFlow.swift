@@ -331,11 +331,11 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 for _ in 0..<20 {
                     try? await Task.sleep(for: .milliseconds(150))
                     guard dictation === take, settings.state == .recording || settings.state == .transcribing else { return }
-                    guard let target = Destination.focused(in: pending.window), let draft = target.makeDraft() else { continue }
+                    guard let target = Destination.focused(in: pending.window), !target.secure else { continue }
 
                     take.target = target
-                    take.draft = draft
-                    bar.followDraft(at: target)
+                    take.draft = target.makeDraft()
+                    if take.draft != nil { bar.followDraft(at: target) }
                     return
                 }
             }

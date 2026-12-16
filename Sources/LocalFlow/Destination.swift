@@ -9,7 +9,8 @@ struct Destination: DraftField {
     private let selection: CFRange?
     let characterCount: Int?
     private let selectedText: String?
-    private enum Input { case selection, typing, terminal, protected }
+    /// `unreadable` fields take typed text and never show it back: Ghostty's terminal, VS Code's editor.
+    private enum Input { case selection, typing, unreadable, protected }
     private let input: Input
 
     var secure: Bool { input == .protected }
@@ -114,7 +115,7 @@ struct Destination: DraftField {
                     guard read(kAXFocusedAttribute, field) as? Bool == true, range?.length == 0 else { return nil }
                     return Destination(field: field, pid: pid, selection: range,
                                        characterCount: read(kAXNumberOfCharactersAttribute, field) as? Int,
-                                       selectedText: nil, input: .terminal)
+                                       selectedText: nil, input: .unreadable)
                 }
 
                 let editable = read("AXEditable", field) as? Bool
@@ -152,8 +153,14 @@ struct Destination: DraftField {
                         selected = read(kAXSelectedTextAttribute, field) as? String
                             ?? string(in: span, of: field, count: count)
                     }
-                    return Destination(field: field, pid: pid, selection: range, characterCount: count,
-                                       selectedText: selected, input: web || !replace ? .typing : .selection)
+                    // VS Code's editor is a proxy without width that stays empty whatever is typed.
+                    var frame = CGRect.null
+                    let proxy = web && read("AXFrame", field).map {
+                        CFGetTypeID($0) == AXValueGetTypeID() && AXValueGetValue($0 as! AXValue, .cgRect, &frame)
+                    } == true && frame.width == 0
+
+                    return Destination(field: field, pid: pid, selection: range, characterCount: count, selectedText: selected,
+                                       input: proxy ? .unreadable : web || !replace ? .typing : .selection)
                 }
                 guard let parent = element(kAXParentAttribute, in: field), !CFEqual(parent, field) else { return nil }
                 field = parent
@@ -299,7 +306,7 @@ struct Destination: DraftField {
     }
 
     func makeDraft() -> LiveDraft? {
-        guard !secure, input != .terminal, let selection, selection.length == 0,
+        guard !secure, input != .unreadable, let selection, selection.length == 0,
               let characterCount, selection.location <= characterCount,
               Self.writable(kAXSelectedTextRangeAttribute, in: field),
               input != .typing || CGPreflightPostEventAccess() else {
@@ -408,8 +415,8 @@ struct Destination: DraftField {
 
     func insert(_ text: String, pasteOnly: Bool = false) async -> Delivery {
         guard !text.isEmpty, stillFocused else { return .changed }
-        // Ghostty reports screen coordinates, so only send a single final line.
-        if input == .terminal {
+        // Ghostty reports screen coordinates and VS Code reports nothing, so only send a single final line.
+        if input == .unreadable {
             return replaceSelection(with: text) == .success ? .posted : .changed
         }
         let start = selection?.location ?? 0
