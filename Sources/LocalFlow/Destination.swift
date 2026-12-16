@@ -87,6 +87,7 @@ struct Destination: DraftField {
                     var names: CFArray?
                     AXUIElementCopyAttributeNames(field, &names)
                     let web = (names as? [String])?.contains("AXEditableAncestor") == true
+                        || element("AXEditableAncestor", in: field) != nil
                     guard editable != false, (replace && !web) || editable == true || canSet(kAXValueAttribute, field)
                     else { return nil }
 
@@ -100,7 +101,7 @@ struct Destination: DraftField {
                         range = CFRange(location: 0, length: 0)
                     }
 
-                    // CodeMirror's empty line exposes a newline, sometimes preceded by the placeholder.
+                    // Empty rich editors can expose a synthetic newline and a placeholder.
                     if range?.location == 0, range?.length == 0, let n = count, (1...1024).contains(n),
                        let value = read(kAXValueAttribute, field) as? String, value.hasSuffix("\n") {
                         let prompt = String(value.dropLast())
@@ -386,8 +387,13 @@ final class LiveDraft {
             if current.count == originalCount + owned.length, current.selection == expected,
                current.text?.utf16.elementsEqual(words.utf16) == true { return true }
 
-            // Web content publishes its selection and text asynchronously. Retry only the read.
-            guard afterEdit, !Task.isCancelled, ContinuousClock.now < deadline else { return false }
+            // A missing attribute can be transient. A known change before our edit is a hard stop.
+            if !afterEdit {
+                if let count = current.count, count != originalCount + owned.length { return false }
+                if let selection = current.selection, selection != expected { return false }
+                if let text = current.text, !text.utf16.elementsEqual(words.utf16) { return false }
+            }
+            guard !Task.isCancelled, ContinuousClock.now < deadline else { return false }
             try? await Task.sleep(for: .milliseconds(10))
         } while true
     }
@@ -411,6 +417,9 @@ final class LiveDraft {
     @discardableResult
     func update(_ words: String) async -> Bool {
         guard state == .active, onUnconfirmedCancel == nil || words.isEmpty else { return false }
+        // A chat may have already sent and cleared the last confirmed draft.
+        if text.utf16.elementsEqual(words.utf16) { return true }
+
         state = .editing
         defer {
             if state == .editing {

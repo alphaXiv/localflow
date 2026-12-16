@@ -259,6 +259,28 @@ final class DictationTests: XCTestCase {
     }
 
     @MainActor
+    func testEmptyRichParagraphDoesNotOffsetTheFirstWord() {
+        let app = AXUIElementCreateApplication(getpid())
+        let editor = AXUIElementCreateApplication(123456)
+        var range = CFRange(location: 0, length: 0)
+        let caret = AXValueCreate(.cfRange, &range)
+        for web in [true, false] {
+            let target = Destination.resolve(pid: getpid(), canSet: { _, element in element == editor }) { key, element in
+                switch (key, element) {
+                case (kAXFocusedUIElementAttribute, app): return editor
+                case (kAXRoleAttribute, editor): return kAXTextAreaRole as CFString
+                case ("AXEditableAncestor", editor) where web: return editor
+                case (kAXSelectedTextRangeAttribute, editor): return caret
+                case (kAXNumberOfCharactersAttribute, editor): return 1 as NSNumber
+                case (kAXValueAttribute, editor): return "\n" as CFString
+                default: return nil
+                }
+            }
+            XCTAssertEqual(target?.characterCount, web ? 0 : 1)
+        }
+    }
+
+    @MainActor
     func testSelectableContentDoesNotAuthorizeTyping() {
         let app = AXUIElementCreateApplication(getpid())
         let focus = AXUIElementCreateApplication(123456)
@@ -324,6 +346,35 @@ final class DictationTests: XCTestCase {
         await draft.expectUpdate("blue sea")
         XCTAssertEqual(editor.string, "blue sea")
         XCTAssertEqual(editor.replacements, ["blue sky", "ea"])
+    }
+
+    @MainActor
+    func testConfirmedFinalIsNotReinsertedAfterComposerClears() async {
+        _ = NSApplication.shared
+        let editor = DraftTextView()
+        let draft = LiveDraft(field: editor, start: 0, originalCount: 0)
+
+        await draft.expectUpdate("Already sent.")
+        editor.string = ""
+        await draft.expectUpdate("Already sent.")
+
+        XCTAssertEqual(editor.replacements, ["Already sent."])
+        XCTAssertTrue(editor.string.isEmpty)
+        await draft.expectUpdate("A different final.", accepted: false)
+    }
+
+    @MainActor
+    func testIncompleteSnapshotBetweenWordsDoesNotLoseTheDraft() async {
+        _ = NSApplication.shared
+        let editor = DraftTextView()
+        let draft = LiveDraft(field: editor, start: 0, originalCount: 0)
+
+        await draft.expectUpdate("Hello")
+        editor.publishing = true
+        await draft.expectUpdate("Hello there.")
+
+        XCTAssertEqual(editor.string, "Hello there.")
+        XCTAssertEqual(editor.replacements, ["Hello", " there."])
     }
 
     @MainActor
@@ -548,7 +599,7 @@ private final class DraftTextView: NSTextView, DraftField {
     var writeFailure: AXError?
     var loseFocusOnSelect = false
     var onDelayedRead: (() -> Void)?
-    private var publishing = false
+    var publishing = false
 
     func snapshot(in range: NSRange) -> (count: Int?, selection: NSRange?, text: String?)? {
         let selection = accessibilitySelectedTextRange()
