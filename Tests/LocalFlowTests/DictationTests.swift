@@ -23,8 +23,7 @@ final class DictationTests: XCTestCase {
 
     @MainActor
     func testDictationShortcutHandlesBothF5ModesAndPassesThroughCommandF5() async throws {
-        let listener = ShortcutListener()
-        listener.toggle = .dictation
+        let listener = ShortcutListener(toggle: .dictation, hold: .rightOption)
         var actions: [ShortcutGesture.Action] = []
         listener.onAction = { actions.append($0) }
 
@@ -46,7 +45,7 @@ final class DictationTests: XCTestCase {
 
     @MainActor
     func testBoundFnPassesThroughNavigationAndStopsFilteringAfterRebinding() async throws {
-        let listener = ShortcutListener()
+        let listener = ShortcutListener(toggle: .fn, hold: .rightOption)
         var actions: [ShortcutGesture.Action] = []
         listener.onAction = { actions.append($0) }
         let fn = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 63, keyDown: true))
@@ -103,7 +102,7 @@ final class DictationTests: XCTestCase {
 
     @MainActor
     func testClickToChooseDestinationDuringPushToTalk() async throws {
-        let listener = ShortcutListener()
+        let listener = ShortcutListener(toggle: .fn, hold: .rightOption)
         let began = expectation(description: "Push to talk began")
         let ended = expectation(description: "Recording completed")
         var actions: [ShortcutGesture.Action] = []
@@ -120,10 +119,30 @@ final class DictationTests: XCTestCase {
         let click = try XCTUnwrap(CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown,
                                          mouseCursorPosition: .zero, mouseButton: .left))
         XCTAssertFalse(listener.receive(click, type: .leftMouseDown))
+        // A release this soon after recording began would be a tap.
+        try await Task.sleep(for: .milliseconds(400))
         option.flags = []
         XCTAssertFalse(listener.receive(option, type: .flagsChanged))
         await fulfillment(of: [ended], timeout: 2)
         XCTAssertEqual(actions, [.beginHold, .endHold])
+    }
+
+    func testShortPressOfTheHoldKeyIsATapEvenAfterRecordingBegan() {
+        var gesture = ShortcutGesture()
+        func change(_ key: Int, _ down: Bool) -> ShortcutGesture.Action? {
+            gesture.change(key: key, down: down, toggle: .dictation, hold: .fn)
+        }
+
+        XCTAssertEqual(change(63, true), .waitForHold)
+        XCTAssertEqual(change(63, false), .tap)
+
+        XCTAssertEqual(change(63, true), .waitForHold)
+        XCTAssertEqual(gesture.held(), .beginHold)
+        XCTAssertEqual(change(63, false), .tap)
+
+        XCTAssertEqual(change(63, true), .waitForHold)
+        XCTAssertNil(change(14, true))
+        XCTAssertNil(change(63, false))
     }
 
     func testMouseHoldEndsOnReleaseAndEscapeCancels() {
@@ -134,6 +153,7 @@ final class DictationTests: XCTestCase {
 
         XCTAssertEqual(change(1004, true), .waitForHold)
         XCTAssertEqual(gesture.held(), .beginHold)
+        XCTAssertNil(gesture.held())
         XCTAssertEqual(change(1004, false), .endHold)
         XCTAssertEqual(change(1004, true), .waitForHold)
         XCTAssertEqual(gesture.held(), .beginHold)

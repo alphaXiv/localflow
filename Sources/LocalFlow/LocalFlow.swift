@@ -22,12 +22,12 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func updateFnAction() {
         let options = settings.options
-        FnKey.reserve(options.reserveFn && settings.shortcutsAllowed && (options.toggle == .fn || options.hold == .fn))
+        FnKey.reserve(settings.shortcutsAllowed && (options.toggle == .fn || options.hold == .fn))
     }
 
     private lazy var status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private lazy var bar = RecordingBar()
-    private let listener = ShortcutListener()
+    private lazy var listener = ShortcutListener(toggle: settings.options.toggle, hold: settings.options.hold)
     private lazy var permissionGuide = PermissionGuide()
     private var dictation: Dictation?
     private var pendingDraft: Task<Void, Never>?
@@ -43,8 +43,6 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         bar.indicator.onFinish = { [weak self] in self?.finish() }
         bar.indicator.onCancel = { [weak self] in self?.cancel() }
-        listener.toggle = settings.options.toggle
-        listener.hold = settings.options.hold
         listener.onAction = { [weak self] action in self?.handle(action) }
         refreshPermissions()
         if let revision = Bundle.main.object(forInfoDictionaryKey: "LocalFlowModelRevision") as? String,
@@ -260,7 +258,6 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let defaults = UserDefaults.standard
             defaults.set(options.toggle.rawValue, forKey: "toggle")
             defaults.set(options.hold.rawValue, forKey: "hold")
-            defaults.set(options.reserveFn, forKey: "reserveFn")
             defaults.set(options.microphoneUID, forKey: "microphone")
             defaults.set(options.lowercase, forKey: "lowercase")
             listener.toggle = options.toggle
@@ -286,8 +283,9 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if settings.state == .recording { finish() } else { begin(handsFree: true) }
         case .beginHold:
             if settings.state == .ready { begin(handsFree: false) }
-        case .cancelHold:
+        case .cancelHold, .tap:
             if settings.state == .recording && !handsFree { cancel() }
+            if action == .tap, settings.options.hold == .fn { FnKey.showEmoji() }
         case .endHold:
             if !handsFree { finish() }
         case .cancel: cancel()

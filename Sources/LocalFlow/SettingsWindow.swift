@@ -14,9 +14,8 @@ struct SettingsState: Codable, Equatable {
     }
 
     struct Options: Codable, Equatable {
-        var toggle = Trigger(rawValue: UserDefaults.standard.integer(forKey: "toggle")) ?? .fn
-        var hold = Trigger(rawValue: UserDefaults.standard.integer(forKey: "hold")) ?? .rightOption
-        var reserveFn = UserDefaults.standard.bool(forKey: "reserveFn")
+        var toggle = Trigger(rawValue: UserDefaults.standard.integer(forKey: "toggle")) ?? .dictation
+        var hold = Trigger(rawValue: UserDefaults.standard.integer(forKey: "hold")) ?? .fn
         var microphoneUID = UserDefaults.standard.string(forKey: "microphone") ?? ""
         var lowercase = UserDefaults.standard.bool(forKey: "lowercase")
     }

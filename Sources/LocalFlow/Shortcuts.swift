@@ -38,8 +38,8 @@ enum Trigger: Int, CaseIterable, Identifiable, Codable {
 }
 
 struct ShortcutGesture {
-    enum Action { case toggle, waitForHold, beginHold, endHold, cancelHold, cancel }
-    private enum State { case idle, tapping, pending, holding }
+    enum Action { case toggle, waitForHold, beginHold, endHold, cancelHold, tap, cancel }
+    private enum State { case idle, tapping, pending, started, holding }
     private var state = State.idle
 
     mutating func change(key: Int?, down: Bool, toggle: Trigger, hold: Trigger) -> Action? {
@@ -48,11 +48,11 @@ struct ShortcutGesture {
                 state = .idle
                 return .cancel
             }
-            if state == .holding, key == 1000 || key == 1001 { return nil }
+            let recording = state == .started || state == .holding
+            if recording, key == 1000 || key == 1001 { return nil }
             guard state == .idle else {
-                let wasHolding = state == .holding
                 state = .idle
-                return wasHolding ? .cancelHold : nil
+                return recording ? .cancelHold : nil
             }
             if key == toggle.rawValue {
                 state = .tapping
@@ -68,17 +68,29 @@ struct ShortcutGesture {
             return .toggle
         }
         if key == hold.rawValue {
-            let wasHolding = state == .holding
+            let was = state
             state = .idle
-            return wasHolding ? .endHold : nil
+            switch was {
+            case .holding: return .endHold
+            case .pending, .started: return .tap
+            case .idle, .tapping: return nil
+            }
         }
         return nil
     }
 
+    /// Called when the hold key has stayed down long enough to record, and again when it has outlasted a tap.
     mutating func held() -> Action? {
-        guard state == .pending else { return nil }
-        state = .holding
-        return .beginHold
+        switch state {
+        case .pending:
+            state = .started
+            return .beginHold
+        case .started:
+            state = .holding
+            return nil
+        case .idle, .tapping, .holding:
+            return nil
+        }
     }
 }
 
@@ -90,9 +102,14 @@ final class ShortcutListener {
     private var captured = Set<Int>()
     private var filtering = false
     private var pending: Task<Void, Never>?
-    var toggle = Trigger.fn
-    var hold = Trigger.rightOption
+    var toggle: Trigger
+    var hold: Trigger
     var onAction: (ShortcutGesture.Action) -> Void = { _ in }
+
+    init(toggle: Trigger, hold: Trigger) {
+        self.toggle = toggle
+        self.hold = hold
+    }
 
     func start() -> Bool {
         let trusted = AXIsProcessTrusted()
@@ -180,13 +197,17 @@ final class ShortcutListener {
             consume = systemKey && captured.remove(key) != nil
         }
 
-        if down || key == hold.rawValue { pending?.cancel() }
+        // A click during a hold picks where the words go, so the hold keeps counting.
+        let click = key == 1000 || key == 1001
+        if (down && !click) || key == hold.rawValue { pending?.cancel() }
         let input = systemKey && !consume ? nil : key
         guard let action = gesture.change(key: input, down: down, toggle: toggle, hold: hold) else { return consume }
         if action == .waitForHold {
             pending = Task {
-                do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
-                if let action = gesture.held() { onAction(action) }
+                for _ in 0..<2 {
+                    do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+                    if let action = gesture.held() { onAction(action) }
+                }
             }
         } else {
             Task { onAction(action) }

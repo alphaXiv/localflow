@@ -86,12 +86,6 @@ struct Preferences: View {
                 shortcut("Hands-free", "Press once to start and again to finish", key: options.toggle, other: flow.options.hold)
                 Divider()
                 shortcut("Push to talk", "Hold to record, release to finish", key: options.hold, other: flow.options.toggle)
-                if flow.options.toggle == .fn || flow.options.hold == .fn {
-                    Divider()
-                    Toggle(isOn: options.reserveFn) {
-                        HStack { Text("Pause the Mac’s Fn action while LocalFlow is open"); Spacer() }
-                    }.toggleStyle(.switch)
-                }
             }
             .disabled(!flow.shortcutsAllowed || flow.state == .recording || flow.state == .transcribing)
 

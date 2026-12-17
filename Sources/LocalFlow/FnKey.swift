@@ -2,9 +2,23 @@ import AppKit
 
 @MainActor
 enum FnKey {
+    private static let backup = "previousFnAction"
+
+    /// Opens Emoji & Symbols as Globe-E does, when that is what the paused Fn action would have opened.
+    static func showEmoji() {
+        let emoji = 2
+        let keyE: CGKeyCode = 14
+        guard (UserDefaults.standard.dictionary(forKey: backup) as? [String: Int])?["active"] == emoji,
+              let source = CGEventSource(stateID: .hidSystemState) else { return }
+        for down in [true, false] {
+            let event = CGEvent(keyboardEventSource: source, virtualKey: keyE, keyDown: down)
+            event?.flags = .maskSecondaryFn
+            event?.post(tap: .cghidEventTap)
+        }
+    }
+
     static func reserve(_ enabled: Bool) {
         let defaults = UserDefaults.standard
-        let backup = "previousFnAction"
         let previous = defaults.dictionary(forKey: backup) as? [String: Int]
         guard enabled != (previous != nil) else { return }
 
