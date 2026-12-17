@@ -268,13 +268,15 @@ struct Destination: DraftField {
         if result == nil, input == .typing, end == 0 || atEnd {
             var line = marker
             if line.map({ $0.height > 32 }) != false {
-                // That box is the whole field, whose first line sits inside its padding.
+                // That box is the whole field. A short one centers its only line, a tall one pads its first.
                 line = nil
                 var whole = CGRect.zero
                 if end == 0, let frame = Self.read("AXFrame", in: field), CFGetTypeID(frame) == AXValueGetTypeID(),
                    AXValueGetValue(frame as! AXValue, .cgRect, &whole), whole.height >= 18 {
-                    let inset = min((whole.height - 18) / 2, 10)
-                    line = CGRect(x: whole.minX + inset, y: whole.minY + inset, width: 0, height: 18)
+                    let centered = (whole.height - 18) / 2
+                    let padding = min(centered, 10)
+                    let top = whole.height <= 52 ? centered : padding
+                    line = CGRect(x: whole.minX + padding, y: whole.minY + top, width: 0, height: 18)
                 }
             }
             if let line {
