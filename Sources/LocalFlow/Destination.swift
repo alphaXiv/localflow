@@ -34,6 +34,18 @@ struct Destination: DraftField {
         return AXUIElementIsAttributeSettable(field, name as CFString, &result) == .success && result.boolValue
     }
 
+    private static var switched = Set<NSRunningApplication>()
+
+    /// Turns Chromium's accessibility tree back off in the apps where LocalFlow turned it on.
+    static func releaseSwitched() {
+        // VoiceOver relies on the same switch and leaves no sign of having set it.
+        guard !NSWorkspace.shared.isVoiceOverEnabled else { return }
+        for owner in switched where !owner.isTerminated {
+            let app = AXUIElementCreateApplication(owner.processIdentifier)
+            AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanFalse)
+        }
+    }
+
     /// The front window of an app that has not published its focus yet, and whether Chromium is now building the tree that holds it.
     static func windowAwaitingFocus() -> (window: AXUIElement, building: Bool)? {
         guard AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
@@ -54,8 +66,12 @@ struct Destination: DraftField {
             let chromium = (try? FileManager.default.contentsOfDirectory(atPath: frameworks))?
                 .contains { $0.hasSuffix(" Framework.framework") } == true
 
-            // Chrome honors this and still reports an error.
-            if chromium { AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue) }
+            if chromium {
+                // A switch found off is LocalFlow's to turn back off. One found on belongs to VoiceOver or another tool.
+                if read("AXEnhancedUserInterface", in: app) as? Bool == false { switched.insert(owner) }
+                // Chrome honors this and still reports an error.
+                AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+            }
             building = chromium
         }
         return (value as! AXUIElement, building)

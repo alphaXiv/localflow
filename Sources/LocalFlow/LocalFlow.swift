@@ -71,6 +71,7 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if settings.state == .transcribing { bar.hide() }
         listener.stop()
         FnKey.reserve(false)
+        Destination.releaseSwitched()
     }
 
     package func applicationDidBecomeActive(_ notification: Notification) {
