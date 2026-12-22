@@ -6,6 +6,8 @@ struct Preferences: View {
     @Environment(\.colorScheme) private var scheme
     @State private var devices: [AVCaptureDevice] = []
     @State private var confirmingDelete = false
+    /// Which permissions someone went to System Settings for from here.
+    @State private var sought = (shortcuts: false, paste: false)
 
     private var flow: SettingsState { host.flow }
 
@@ -67,17 +69,20 @@ struct Preferences: View {
                 }
                 Divider()
                 permission("Input Monitoring", "Required for keyboard and mouse shortcuts", granted: flow.shortcutsAllowed) {
+                    sought.shortcuts = true
                     host.send(.shortcuts)
                 }
                 Divider()
                 permission("Automatic paste", "Optional · \(PermissionGuide.Permission.accessibility.title)", granted: flow.pasteAllowed) {
+                    sought.paste = true
                     host.send(.paste)
                 }
-                if !flow.shortcutsAllowed || !flow.pasteAllowed {
+                let lacksShortcuts = sought.shortcuts && !flow.shortcutsAllowed
+                if lacksShortcuts || sought.paste && !flow.pasteAllowed {
                     HStack {
-                        Text(flow.shortcutsAllowed
-                            ? "This copy lacks access. If the switch is on, select LocalFlow in System Settings and click the minus button. Drag this copy back from Finder and turn it on."
-                            : "Click Open Settings again to reopen the drag guide, or drag LocalFlow from Finder.")
+                        Text(lacksShortcuts
+                            ? "Click Open Settings again to reopen the drag guide, or drag LocalFlow from Finder."
+                            : "This copy lacks access. If the switch is on, select LocalFlow in System Settings and click the minus button. Drag this copy back from Finder and turn it on.")
                             .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         Spacer()
                         Button("Show in Finder") {
@@ -121,17 +126,17 @@ struct Preferences: View {
                     if let result = flow.secondMicrophone {
                         Text(result).font(.callout).foregroundStyle(.secondary)
                     }
-                }
-                if flow.saved {
-                    Divider()
-                    HStack {
-                        Button("Open Folder") { host.send(.openSaved) }
-                        Button("Delete All…") { confirmingDelete = true }
-                    }
-                    .confirmationDialog("Delete all saved dictations?", isPresented: $confirmingDelete) {
-                        Button("Delete All", role: .destructive) { host.send(.deleteSaved) }
-                    } message: {
-                        Text("This deletes the dictations folder, with every recording and its text. You can’t undo this.")
+                    if flow.saved {
+                        Divider()
+                        HStack {
+                            Button("Open Folder") { host.send(.openSaved) }
+                            Button("Delete All…") { confirmingDelete = true }
+                        }
+                        .confirmationDialog("Delete all saved dictations?", isPresented: $confirmingDelete) {
+                            Button("Delete All", role: .destructive) { host.send(.deleteSaved) }
+                        } message: {
+                            Text("This deletes the dictations folder, with every recording and its text. You can’t undo this.")
+                        }
                     }
                 }
             }
@@ -162,7 +167,7 @@ struct Preferences: View {
         if !flow.pasteAllowed {
             return "After dictation, copy the text from the transcript card and paste it where you want it. Press Esc to cancel dictation."
         }
-        return "Preview shows the latest words when LocalFlow can’t type live. Moving the cursor stops live typing and leaves your draft in place."
+        return "If LocalFlow can’t type live in an app, your words appear at the bottom of the screen and are pasted when you finish. Moving the cursor stops live typing and leaves your draft in place."
     }
 
     private func group<Content: View>(_ name: String, @ViewBuilder content: () -> Content) -> some View {

@@ -73,14 +73,14 @@ final class EditBox: NSPanel, NSTextViewDelegate, AVAudioPlayerDelegate {
     private var isCommitting = false
     private var pasted: (app: String, at: Date)?
     var isPasted: Bool { pasted != nil }
+    /// Holds kept words that went nowhere and haven't been in sight since.
+    private(set) var isWaiting = false
     /// Saving failed, and the words can go without it.
     private var skipsSaving = false
     private var opened = ContinuousClock.now
     private var saves = 0
     /// Each recording's row as last saved. Answers that come later are added to it.
     private var saved: [Int: SavedDictation] = [:]
-    /// The latest paste. Each one waits for the one before it.
-    private(set) static var pastes: Task<Void, Never>?
     /// Once no paste is under way, these are the only words that quitting would lose.
     static var unsent: [String] { onScreen.map(\.finished.string).filter { $0.contains { !$0.isWhitespace } } }
     private var player: AVAudioPlayer?
@@ -180,10 +180,11 @@ final class EditBox: NSPanel, NSTextViewDelegate, AVAudioPlayerDelegate {
     /// Puts the final words in, and lets them be edited. A problem has to be read before Return pastes them.
     /// Returns which of the box's recordings this is. `finishChecking` has to follow once the listeners are done with it.
     @discardableResult
-    func settle(_ words: String, phrases: [Recognizer.Phrase], audio: Microphone.Audio, began: Date,
+    func settle(_ words: String, phrases: [Recognizer.Phrase], audio: Microphone.Audio, began: Date, textAfter: Double? = nil,
                 second: Task<Microphone.Audio, Never>? = nil, problem: String? = nil) -> Int? {
         guard let recording else { return nil }
-        let row = SavedDictation(box: id, at: began, app: app?.bundleIdentifier, audio: audio, phrases: phrases, wrote: words)
+        var row = SavedDictation(box: id, at: began, app: app?.bundleIdentifier, audio: audio, phrases: phrases, wrote: words)
+        row.textAfter = textAfter
         let take = Take(row: row, audio: audio, second: second, deletions: recording.deletions, words: row.words(in: audio.samples))
         let added = NSMutableAttributedString(attributedString: spaced(words, in: recording.range))
         let start = (added.string as NSString).range(of: words, options: .literal).location
@@ -202,6 +203,16 @@ final class EditBox: NSPanel, NSTextViewDelegate, AVAudioPlayerDelegate {
         if let problem { open(keyboard: true, noting: .plain(problem)) }
         if commits { commit() }
         return takes.count - 1
+    }
+
+    /// Takes in words that never had a box, so that reopening this one brings them back. An app may have taken them already.
+    func keep(_ words: String, pastedInto app: String? = nil) {
+        // Beside words that went nowhere, these would be pasted a second time.
+        guard app == nil || !isWaiting else { return }
+        let end = NSRange(location: text.string.utf16.count, length: 0)
+        _ = replace(end, with: spaced(words, in: end))
+        isWaiting = app == nil
+        pasted = app.map { ($0, .now) }
     }
 
     /// Drops the recording under way and keeps the rest.
@@ -249,6 +260,8 @@ final class EditBox: NSPanel, NSTextViewDelegate, AVAudioPlayerDelegate {
 
     /// Whether a second opinion would still be shown or saved.
     var wantsOpinions: Bool { isOpen || folder() != nil }
+
+    func sentence(before phrase: Int, of take: Int) -> String { takes[take].row.sentence(before: phrase) }
 
     /// Takes in what the listeners wrote for one phrase, whenever that comes. Only words in sight can be asked about,
     /// and nothing may move while a recording or an input method is writing.
@@ -588,6 +601,7 @@ final class EditBox: NSPanel, NSTextViewDelegate, AVAudioPlayerDelegate {
 
     private func open(keyboard: Bool, noting note: EditBoxView.Note? = nil) {
         self.note = note
+        isWaiting = false
         let appears = !isOpen
         if appears {
             hangs = isFailed
@@ -816,54 +830,27 @@ final class EditBox: NSPanel, NSTextViewDelegate, AVAudioPlayerDelegate {
         }
         if copies { return copyAll() }
         leave { [self, app, opened] in
-            Self.pastes = Task { [last = Self.pastes] in
-                await last?.value
-                await paste(words, into: app, askedSince: opened)
+            PasteOffer.paste(words, into: app, in: mac, while: { self.opened == opened }) { [self] outcome in
+                // Reopening the box takes its Return back.
+                guard self.opened == opened else { return }
+                switch outcome {
+                case .taken:
+                    pasted = (app?.localizedName ?? "the app", .now)
+                    onLanded()
+                case .otherApp:
+                    // The next Return is for the one in front.
+                    self.app = mac.frontApp()
+                    open(keyboard: true, noting: .failed("\(app?.localizedName ?? "The app") is no longer in front.",
+                                                         "Press Return to paste into \(self.app?.localizedName ?? "this app")."))
+                case .secure:
+                    open(keyboard: true, noting: .failed("A password field is blocking paste.", "Leave it and press Return, or copy your text."))
+                case .unsent:
+                    open(keyboard: true, noting: .failed("Couldn’t paste.", "Copy your text or enable automatic paste in LocalFlow settings."))
+                case .ignored:
+                    open(keyboard: false, noting: .failed("Nothing took your text.", "Click where it belongs, come back and press Return."))
+                }
             }
         }
-    }
-
-    /// Why the words can't be pasted now. After a change of app, the next Return is for the one in front.
-    private func obstacle(to app: NSRunningApplication?) -> EditBoxView.Note? {
-        let front = mac.frontApp()
-        guard let app, front?.processIdentifier == app.processIdentifier else {
-            self.app = front
-            return .failed("\(app?.localizedName ?? "The app") is no longer in front.", "Press Return to paste into \(front?.localizedName ?? "this app").")
-        }
-        return mac.isSecure() ? .failed("A password field is blocking paste.", "Leave it and press Return, or copy your text.") : nil
-    }
-
-    private func paste(_ words: String, into app: NSRunningApplication?, askedSince asked: ContinuousClock.Instant) async {
-        // The app gets the keyboard back a moment after the box lets go of it.
-        try? await Task.sleep(for: .milliseconds(60))
-        // Reopening the box takes its Return back.
-        guard opened == asked else { return }
-        if let obstacle = obstacle(to: app) { return open(keyboard: true, noting: obstacle) }
-
-        // What comes next, typed or dictated, would otherwise touch the last word.
-        let offer = PasteOffer(words.last?.isWhitespace == true ? words : words + " ", on: mac.clipboard)
-        // Putting aside what was on the clipboard can take long enough to switch apps.
-        if let obstacle = obstacle(to: app) {
-            offer.withdraw()
-            return open(keyboard: true, noting: obstacle)
-        }
-        guard let app, mac.pressPaste(app.processIdentifier) else {
-            offer.withdraw()
-            return open(keyboard: true, noting: .failed("Couldn’t paste.", "Copy your text or enable automatic paste in LocalFlow settings."))
-        }
-        if await offer.isTaken(within: .seconds(3)) {
-            if opened == asked {
-                pasted = (app.localizedName ?? "the app", .now)
-                onLanded()
-            }
-            // An app can ask more than once, and a clipboard manager may have asked before it.
-            try? await Task.sleep(for: .seconds(2))
-        }
-
-        // The box comes back only once its words can't land any more.
-        offer.withdraw()
-        guard !offer.isTaken, opened == asked else { return }
-        open(keyboard: false, noting: .failed("Nothing took your text.", "Click where it belongs, come back and press Return."))
     }
 
     private nonisolated static func pressPaste(in app: pid_t) -> Bool {

@@ -432,6 +432,91 @@ def recognize(audio, qwen, whisper, tokenizer, emit=None, proposal=()) -> tuple[
     return texts[0], final, candidates
 
 
+_JOINT_MARKS = ".,?!;:…"
+
+
+def _joint_choices(before, after):
+    """Every way to write two phrases as one text, as (mark, first text, second text). Their words never change."""
+    stem = before.rstrip(_JOINT_MARKS)
+    word, space, rest = after.partition(" ")
+    # The last point of “a.m.” or “Dr.” belongs to the word.
+    shortened = before.endswith(".") and re.search(r"(\w\.\w+|\b(Mr|Mrs|Ms|Dr|Prof|St|vs|etc))$", stem)
+    if shortened or not stem[-1:].isalnum() or not word[:1].isalpha():
+        return []
+
+    small, large = word[0].lower() + word[1:], word[0].upper() + word[1:]
+    # “I’m”, “API” and “iPhone” look the same anywhere in a sentence.
+    if re.match(r"I\b", word) or any(letter.isupper() for letter in word[1:]):
+        small = large = word
+    # A name keeps its capital inside a sentence, so the model hears both.
+    choices = [(".", large), ("?", large), (",", small), ("", small), (",", large), ("", large)]
+    return [(mark, stem + mark, word + space + rest) for mark, word in dict.fromkeys(choices)]
+
+
+def _score_texts(model, audio, texts):
+    """How likely Qwen finds each text for the recording, as summed log probabilities. Their common beginning runs once."""
+    encoded = [model._tokenizer.encode(text, add_special_tokens=False) for text in texts]
+    shared = min(len(os.path.commonprefix(encoded)), min(map(len, encoded)) - 1)
+    logits, cache = _prefill(model, audio)
+    if shared:
+        logits = model(mx.array([encoded[0][:shared]], dtype=mx.int32), cache=cache)[0, -1:]
+
+    for layer in cache:
+        layer.keys = mx.repeat(layer.keys, len(texts), axis=0)
+        layer.values = mx.repeat(layer.values, len(texts), axis=0)
+    endings = [tokens[shared:] for tokens in encoded]
+    longest = max(map(len, endings))
+    targets = mx.array([ending + [0] * (longest - len(ending)) for ending in endings], dtype=mx.int32)
+    logits = mx.repeat(logits[None], len(texts), axis=0)
+    if longest > 1:
+        logits = mx.concatenate([logits, model(targets[:, :-1], cache=cache)], axis=1)
+
+    logits = logits.astype(mx.float32)
+    chosen = mx.take_along_axis(logits, targets[..., None], axis=-1)[..., 0] - mx.logsumexp(logits, axis=-1)
+    real = mx.array([[1.0] * len(ending) + [0.0] * (longest - len(ending)) for ending in endings])
+    return (chosen * real).sum(axis=-1).tolist()
+
+
+class Previous:
+    """The last phrase with words. Alone, every phrase sounds finished. Heard with the next one, it may go on."""
+
+    def __init__(self):
+        self.audio = np.zeros(0, dtype=np.float32)
+        self.text = ""
+        self.settled = None
+
+    def _likeliest(self, audio, text, qwen):
+        both = np.concatenate([self.audio, audio])
+        choices = _joint_choices(self.text, text) if len(both) <= N_SAMPLES else []
+        if not choices:
+            return None
+        scores = _score_texts(qwen, both, [f"{first} {second}" for _, first, second in choices])
+        return choices[max(range(len(choices)), key=scores.__getitem__)]
+
+    def settle(self, audio, draft, qwen):
+        """Choose while the new phrase is still being said, so nobody waits at the end. Two seconds of it are enough."""
+        if self.settled or len(audio) < 2 * SAMPLE_RATE:
+            return
+        if choice := self._likeliest(audio, draft, qwen):
+            mark, _, second = choice
+            self.settled = _norm_words(second)[:1], mark, second[0]
+
+    def join(self, audio, text, qwen):
+        """The mark that belongs before the new phrase, or None to leave it, and the phrase with the capital that fits."""
+        if not text:
+            self.audio = np.concatenate([self.audio, audio])
+            return None, text
+
+        # The final words can start differently from the draft. Then the choice is made again.
+        start = _norm_words(text)[:1]
+        choices = _joint_choices(self.text, text)
+        choice = next((c for c in choices if self.settled == (start, c[0], c[2][0])), None)
+        choice = choice or self._likeliest(audio, text, qwen)
+        mark, _, text = choice or (None, None, text)
+        self.audio, self.text, self.settled = audio, text, None
+        return mark, text
+
+
 def pause_cut(audio):
     # Use only the first four seconds to calibrate. More audio must never move a cut.
     frame = SAMPLE_RATE // 50
@@ -464,8 +549,9 @@ def draft(audio, qwen, emit, preview):
     return text
 
 
-def transcribe(audio, preview, qwen, whisper, tokenizer, replies, proposal=()):
+def transcribe(audio, preview, previous, qwen, whisper, tokenizer, replies, proposal=()):
     parts = []
+    joint = None
     phrases = []
     last_update = 0.0
 
@@ -491,7 +577,10 @@ def transcribe(audio, preview, qwen, whisper, tokenizer, replies, proposal=()):
             cut = N_SAMPLES - tail.size + quiet * 800 + 400
         if not cut:
             if preview:
-                return {"text": draft(audio, qwen, emit, preview)}
+                text = draft(audio, qwen, emit, preview)
+                if not select.select([sys.stdin], [], [], 0)[0]:
+                    previous.settle(audio, text, qwen)
+                return {"text": text}
             cut = len(audio)
 
         if preview:
@@ -499,12 +588,17 @@ def transcribe(audio, preview, qwen, whisper, tokenizer, replies, proposal=()):
         _, text, candidates = recognize(audio[:cut], qwen, whisper, tokenizer, emit if replies else None, proposal)
         proposal = ()
         phrases.append({"samples": cut, "text": text, "candidates": candidates})
+        mark, text = previous.join(audio[:cut], text, qwen)
         if preview:
-            return {"text": text, "consumed": cut, "phrases": phrases}
+            return {"text": text, "joint": mark, "consumed": cut, "phrases": phrases}
+        if mark is not None and parts:
+            parts[-1] = parts[-1].rstrip(_JOINT_MARKS) + mark
+        elif mark is not None:
+            joint = mark
         if text:
             parts.append(text)
         audio = audio[cut:]
-    return {"text": " ".join(parts), "phrases": phrases}
+    return {"text": " ".join(parts), "joint": joint, "phrases": phrases}
 
 
 _NORMALIZE = EnglishTextNormalizer(json.loads(Path(__file__).with_name("spellings.json").read_text()))
@@ -723,7 +817,7 @@ def main():
         from mlx_audio.stt.utils import load_audio
 
         audio = np.asarray(load_audio(str(args.file), sr=SAMPLE_RATE))
-        result = transcribe(audio, None, qwen, whisper, tokenizer, None)
+        result = transcribe(audio, None, Previous(), qwen, whisper, tokenizer, None)
         print(result["text"], file=replies)
         return
 
@@ -738,9 +832,11 @@ def main():
     # Reading ahead would hide the next request from `select`.
     stream = io.BufferedReader(sys.stdin.buffer.raw, 1)
     preview = None
+    previous = Previous()
     while mode := stream.read(1):
         if mode == b"X":
             preview = None
+            previous = Previous()
             mx.clear_cache()
             continue
         if mode == b"S":
@@ -756,6 +852,8 @@ def main():
             preview = None
         elif mode == b"D" or (mode == b"C" and preview is None):
             preview = Draft()
+            if mode == b"D":
+                previous = Previous()
 
         size = int.from_bytes(header, "little")
         samples = stream.read(size)
@@ -775,7 +873,7 @@ def main():
                 found = doubts(phrase["text"], phrase["candidates"], heard)
                 replies.write(json.dumps({"heard": heard, "doubts": found}) + "\n")
                 continue
-            result = transcribe(audio, preview, qwen, whisper, tokenizer, replies, proposal)
+            result = transcribe(audio, preview, previous, qwen, whisper, tokenizer, replies, proposal)
             if result.get("consumed"):
                 preview = None
             replies.write(json.dumps(result) + "\n")
@@ -786,6 +884,8 @@ def main():
             preview = None
             replies.write('{"error":true}\n')
         finally:
+            if mode == b"F":
+                previous = Previous()
             del audio, samples, proposal
             if preview is None:
                 mx.clear_cache()

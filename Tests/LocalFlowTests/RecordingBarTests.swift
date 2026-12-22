@@ -315,7 +315,9 @@ final class RecordingBarTests: XCTestCase {
         XCTAssertTrue(live.contains(bar.indicator.controls.frame))
 
         bar.processing()
+        XCTAssertNil(bar.heldWords, "a draft isn't worth keeping")
         bar.offer(text, reason: "LocalFlow couldn’t access a text field. Copy your text to paste it yourself.")
+        XCTAssertEqual(bar.heldWords, text)
         run(bar.indicator, with: bar, 1.2)
         XCTAssertFalse(bar.indicator.isVisible)
         XCTAssertFalse(bar.indicator.controls.isVisible)
@@ -324,6 +326,7 @@ final class RecordingBarTests: XCTestCase {
         XCTAssertGreaterThan(bar.frame.maxY, live.maxY)
 
         bar.hide()
+        XCTAssertNil(bar.heldWords, "Copy and Discard both end here")
         run(bar.indicator, with: bar, 0.3)
         XCTAssertFalse(bar.isVisible)
     }
@@ -355,28 +358,14 @@ final class RecordingBarTests: XCTestCase {
     }
 
     @MainActor
-    func testCaptureViews() async throws {
+    func testCaptureSettings() throws {
         guard let path = ProcessInfo.processInfo.environment["LOCALFLOW_CAPTURES"] else {
-            throw XCTSkip("Set LOCALFLOW_CAPTURES to render the recording views.")
+            throw XCTSkip("Set LOCALFLOW_CAPTURES to render Settings.")
         }
 
         _ = NSApplication.shared
         let folder = URL(fileURLWithPath: path, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-
-        func capture(_ view: NSView, _ name: String) throws {
-            view.layoutSubtreeIfNeeded()
-            let size = view.bounds.size
-            let rep = try XCTUnwrap(NSBitmapImageRep(
-                bitmapDataPlanes: nil, pixelsWide: Int(size.width * 2), pixelsHigh: Int(size.height * 2),
-                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
-                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
-            ))
-            rep.size = size
-            view.cacheDisplay(in: view.bounds, to: rep)
-            let image = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
-            try image.write(to: folder.appendingPathComponent(name + ".png"))
-        }
 
         for (name, state) in [("setup", SettingsState.State.ready), ("shortcuts", .ready), ("paste", .ready),
                               ("download", .needsDownload), ("installing", .installing),
@@ -399,8 +388,30 @@ final class RecordingBarTests: XCTestCase {
             window.setContentSize(settings.fittingSize)
             settings.layoutSubtreeIfNeeded()
             window.displayIfNeeded()
-            try capture(settings, "settings-" + name)
+
+            let size = settings.bounds.size
+            let rep = try XCTUnwrap(NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: Int(size.width * 2), pixelsHigh: Int(size.height * 2),
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+            ))
+            rep.size = size
+            settings.cacheDisplay(in: settings.bounds, to: rep)
+            let image = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+            try image.write(to: folder.appendingPathComponent("settings-\(name).png"))
         }
+    }
+
+    /// Shows the real card and bead on the screen for a moment.
+    @MainActor
+    func testCaptureViews() async throws {
+        guard let path = ProcessInfo.processInfo.environment["LOCALFLOW_CAPTURES"] else {
+            throw XCTSkip("Set LOCALFLOW_CAPTURES to render the recording views.")
+        }
+
+        _ = NSApplication.shared
+        let folder = URL(fileURLWithPath: path, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
 
         func write(_ context: CGContext, _ name: String) throws {
             let rep = NSBitmapImageRep(cgImage: try XCTUnwrap(context.makeImage()))

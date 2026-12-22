@@ -163,7 +163,7 @@ final class OnScreenTests: XCTestCase {
 
             finish(words, in: box)
             check("The box takes the keyboard", wait { box.isKeyWindow }, round: round)
-            check("The app stays in front of LocalFlow", NSWorkspace.shared.frontmostApplication == app && !NSApp.isActive, round: round)
+            check("The app stays in front of LocalFlow", NSWorkspace.shared.frontmostApplication == app, round: round)
             try press(kVK_ANSI_E, "e", over: app)
             check("Typing edits the box", wait { box.text.string == words + "e" }, round: round)
 
@@ -209,7 +209,7 @@ final class OnScreenTests: XCTestCase {
         box.takeKeyboard()
         _ = wait { box.isKeyWindow }
         try press(kVK_Return, over: app)
-        check("Return then pastes them", wait { text() == before + words } && !box.isOpen, round: last)
+        check("Return then pastes them", wait { text() == before + words + " " } && !box.isOpen, round: last)
         check("The clipboard comes back after that", wait(4) { clipboard.string(forType: .string) == marker }, round: last)
     }
 

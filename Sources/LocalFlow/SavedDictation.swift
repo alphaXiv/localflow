@@ -31,6 +31,8 @@ struct SavedDictation: Codable, Sendable {
     let microphoneMode: Int?
     /// Seconds from the key going down to the first sample that isn't zero. Nil if there was no key.
     let soundAfter: Double?
+    /// Seconds from the end of the recording to its final words. Nil if they never came.
+    var textAfter: Double?
     private(set) var recordings: [Recording]
     /// A second microphone that was on but gave nothing to keep.
     private(set) var missingRecording: MissingRecording?
@@ -82,6 +84,18 @@ struct SavedDictation: Codable, Sendable {
         return spans
     }
 
+    /// Nil if the phrase has no words.
+    private func place(of phrase: Int) -> Range<String.Index>? {
+        let began = phrases[..<phrase].reduce(0) { $0 + $1.samples }
+        return spans.first { $0.samples.lowerBound == began }?.words
+    }
+
+    /// What stands before a phrase that goes on with a small letter. Nothing before one that kept its capital, which can be a name.
+    func sentence(before phrase: Int) -> String {
+        guard let words = place(of: phrase), wrote[words].first(where: \.isLetter)?.isLowercase == true else { return "" }
+        return String(wrote[..<words.lowerBound])
+    }
+
     private static func counts(_ character: Character) -> Bool { character.isLetter || character.isNumber }
 
     /// Each word of `wrote` in UTF-16, and roughly when it was said. The engine gives no word times, so the words of
@@ -117,8 +131,8 @@ struct SavedDictation: Codable, Sendable {
 
     /// What to ask about the places where a listener or a close candidate heard other words, and where in `wrote`, in UTF-16.
     func questions(in opinion: Recognizer.SecondOpinion, on index: Int) -> [(doubt: Doubt, place: NSRange, guess: Int)] {
-        let text = phrases[index].text, began = phrases[..<index].reduce(0) { $0 + $1.samples }
-        guard let words = spans.first(where: { $0.samples.lowerBound == began })?.words else { return [] }
+        let text = phrases[index].text
+        guard let words = self.place(of: index) else { return [] }
 
         func place(_ offset: Int) -> String.Index {
             let before = text[..<text.unicodeScalars.index(text.startIndex, offsetBy: offset)]

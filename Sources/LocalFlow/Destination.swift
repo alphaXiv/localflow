@@ -36,7 +36,7 @@ struct Destination: DraftField {
 
     private static var switched = Set<NSRunningApplication>()
 
-    /// Turns Chromium's accessibility tree back off in the apps where LocalFlow turned it on.
+    /// Turns a browser's accessibility tree back off where LocalFlow turned it on.
     static func releaseSwitched() {
         // VoiceOver relies on the same switch and leaves no sign of having set it.
         guard !NSWorkspace.shared.isVoiceOverEnabled else { return }
@@ -47,6 +47,7 @@ struct Destination: DraftField {
     }
 
     /// The front window of an app that has not published its focus yet, and whether Chromium is now building the tree that holds it.
+    /// Firefox builds one too, but leaves out the field that had the focus before.
     static func windowAwaitingFocus() -> (window: AXUIElement, building: Bool)? {
         guard AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
               let owner = NSWorkspace.shared.frontmostApplication,
@@ -54,19 +55,22 @@ struct Destination: DraftField {
         let app = AXUIElementCreateApplication(owner.processIdentifier)
         AXUIElementSetMessagingTimeout(app, 0.2)
         var focus: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &focus) == .noValue,
-              let value = read(kAXFocusedWindowAttribute, in: app),
-              CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        let answer = AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &focus)
+        guard let value = read(kAXFocusedWindowAttribute, in: app), CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+
+        let contents = owner.bundleURL?.appendingPathComponent("Contents").path ?? ""
+        // Without its tree, Firefox and its relatives say that the window itself has the focus.
+        let gecko = focus.map { CFEqual($0, value) } == true && FileManager.default.fileExists(atPath: contents + "/MacOS/XUL")
+        guard answer == .noValue || gecko else { return nil }
 
         // Chromium builds its tree two seconds after the last request, so ask once.
         var building = AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue) == .success
         if !building {
-            // Browsers answer only to the attribute other apps read as VoiceOver running, so it goes to Chromium bundles alone.
-            let frameworks = owner.bundleURL?.appendingPathComponent("Contents/Frameworks").path ?? ""
-            let chromium = (try? FileManager.default.contentsOfDirectory(atPath: frameworks))?
+            // Browsers answer only to the attribute other apps read as VoiceOver running, so it goes to them alone.
+            let chromium = (try? FileManager.default.contentsOfDirectory(atPath: contents + "/Frameworks"))?
                 .contains { $0.hasSuffix(" Framework.framework") } == true
 
-            if chromium {
+            if chromium || gecko {
                 // A switch found off is LocalFlow's to turn back off. One found on belongs to VoiceOver or another tool.
                 if read("AXEnhancedUserInterface", in: app) as? Bool == false { switched.insert(owner) }
                 // Chrome honors this and still reports an error.
@@ -647,6 +651,8 @@ final class LiveDraft {
 
 @MainActor
 func withTemporaryPaste(_ text: String, on board: NSPasteboard, perform: () async -> Bool) async -> Bool {
+    // An offer still standing holds the clipboard that has to come back.
+    PasteOffer.current?.withdraw()
     let original = board.changeCount
     var snapshot = [NSPasteboardItem]()
     for source in board.pasteboardItems ?? [] {

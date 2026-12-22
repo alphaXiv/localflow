@@ -60,6 +60,12 @@ final class RecordingBar: NSPanel {
         listen(handsFree: handsFree, at: nil)
     }
 
+    /// The words on a card that nobody has copied or discarded yet.
+    var heldWords: String? {
+        guard let card, !card.live, motion?.action != .dismiss else { return nil }
+        return card.transcript.string
+    }
+
     func meter(_ level: CGFloat) {
         indicator.meter(level)
     }
@@ -86,7 +92,10 @@ final class RecordingBar: NSPanel {
     func cue(_ cue: EditBox.BeadCue, from box: EditBox) {
         guard self.box === box else { return }
         switch cue {
-        case .scatter(let places): return indicator.scatter(to: places)
+        case .scatter(let places):
+            // The questions may have moved the words that the bead rests after.
+            follow()
+            return indicator.scatter(to: places)
         case .check: indicator.complete()
         case .leave: indicator.dismiss()
         }

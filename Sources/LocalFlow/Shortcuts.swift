@@ -123,7 +123,7 @@ final class ShortcutListener {
     /// Whether keys can be kept from other apps.
     var filtering = false
     private var pending: Task<Void, Never>?
-    /// Actions sent but not handled yet. One of them may be a start.
+    /// Hands-free presses sent but not handled yet. One of them may be a start.
     private var unhandled = 0
     var toggle: Trigger
     var hold: Trigger
@@ -260,9 +260,9 @@ final class ShortcutListener {
                 }
             }
         } else {
-            unhandled += 1
+            if action == .toggle { unhandled += 1 }
             Task {
-                unhandled -= 1
+                if action == .toggle { unhandled -= 1 }
                 onAction(action)
             }
         }

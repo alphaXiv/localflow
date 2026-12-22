@@ -1,6 +1,6 @@
 # What worked in training
 
-[Run the Mac engine](../README.md#transcribe-a-wav) · [Download the weights](https://huggingface.co/alphaXiv/localflow) · [Repeat on your own recordings](README.md)
+[Run the Mac engine](../Engine/recognize.py) · [Download the weights](https://huggingface.co/alphaXiv/localflow) · [Repeat on your own recordings](README.md)
 
 Qwen proposes up to four transcripts. Whisper scores them against the audio to help choose the final wording. We adapted both models to one speaker’s English dictation. The recordings and transcripts are private. You can repeat the procedure on your own voice or [evaluate the released models on public recordings](README.md#run-a-public-comparison).
 

@@ -88,7 +88,7 @@ actor Recognizer {
     }
 
     func transcribe(_ samples: [Float], pass: Pass = .final, partial: Partial? = nil) async throws
-        -> (text: String, consumed: Int, phrases: [Phrase]) {
+        -> (text: String, joint: String?, consumed: Int, phrases: [Phrase]) {
         let deadline = deadline(after: patience + .seconds(Double(samples.count) / Double(sampleRate)))
         defer { deadline.cancel() }
         try send(samples.withUnsafeBytes { Data($0) }, as: pass.rawValue)
@@ -98,7 +98,7 @@ actor Recognizer {
         guard let text = result.text, (0...samples.count).contains(consumed) else {
             throw CocoaError(.fileReadCorruptFile)
         }
-        return (text, consumed, result.phrases ?? [])
+        return (text, result.joint, consumed, result.phrases ?? [])
     }
 
     /// How well each text fits up to 30 seconds of speech. Higher is better.
@@ -125,6 +125,8 @@ actor Recognizer {
         let ready: Bool?
         let partial: String?
         let text: String?
+        /// The mark that belongs between the last phrase and this one. Nil leaves what is there.
+        let joint: String?
         let consumed: Int?
         let phrases: [Phrase]?
         let scores: [Double]?
@@ -153,19 +155,22 @@ struct RollingPreview {
     private(set) var visible = ""
     private(set) var offset = 0
 
-    private func joining(_ words: String) -> String {
-        [prefix, words].filter { !$0.isEmpty }.joined(separator: " ")
+    private func joining(_ words: String, by joint: String? = nil) -> String {
+        guard !prefix.isEmpty, !words.isEmpty else { return prefix + words }
+        guard let joint else { return prefix + " " + words }
+        let marks = prefix.reversed().prefix { ".,?!;:…".contains($0) }
+        return prefix.dropLast(marks.count) + joint + " " + words
     }
 
     func finish(_ samples: [Float], using engine: Recognizer, partial: Recognizer.Partial? = nil) async throws
         -> (text: String, phrases: [Recognizer.Phrase]) {
         guard samples.count > offset else { return (prefix, []) }
         let tail = try await engine.transcribe(Array(samples.dropFirst(offset)), partial: partial)
-        return (joining(tail.text), tail.phrases)
+        return (joining(tail.text, by: tail.joint), tail.phrases)
     }
 
-    mutating func append(_ words: String, consumed: Int = 0, partial: Bool = false) -> String? {
-        let next = joining(words)
+    mutating func append(_ words: String, joint: String? = nil, consumed: Int = 0, partial: Bool = false) -> String? {
+        let next = joining(words, by: joint)
         if consumed > 0 {
             offset += consumed
             prefix = next

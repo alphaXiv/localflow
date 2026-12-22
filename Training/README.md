@@ -26,7 +26,7 @@ Use mono 16 kHz PCM16 WAV files of up to 30 seconds. Paths are relative to the m
 
 ### Use dictations you checked
 
-With [**Dataset building mode**](../README.md#dataset-building-mode) on, the app keeps what you paste in `~/LocalFlowData/dictations`. When you have at least three days of it, list the clips worth training on.
+With [**Dataset building mode**](../README.md#distill-your-own-voice) on, the app keeps what you paste in `~/LocalFlowData/dictations`. When you have at least three days of it, list the clips worth training on.
 
 ```sh
 python3 Training/collect.py
@@ -34,7 +34,7 @@ python3 Training/collect.py
 
 This writes `manifest.jsonl` in that folder, with one session per day. Use the folder in place of `~/LocalFlowData` below. The command leaves the capture overlay’s recordings alone.
 
-Each line of `dictations.jsonl` is one recording. If an `id` appears again, the later line replaces the earlier one. `wrote` is LocalFlow’s text, `after` is yours, and `phrases` holds the candidates with their scores. `at` is when the recording started, in your local time, and `build` is the LocalFlow build that wrote the row. `soundAfter` is how many seconds after the key went down the microphone first heard anything. A second microphone adds its own entry to `recordings`. Its `startOffsetSeconds` is how long after the first one it came on, and is negative if it was earlier. If it was on but gave nothing to keep, `missingRecording` has its `microphone` and `why`: `silent`, `nothing arrived` or `no shared clock`. `microphone` can be empty if it wasn’t found or couldn’t start. A row with neither had no second microphone of its own, or that one was still finishing, or LocalFlow quit before it was done. LocalFlow scores both versions of each edit against the recording and gives it a `kind`:
+Each line of `dictations.jsonl` is one recording. If an `id` appears again, the later line replaces the earlier one. `wrote` is LocalFlow’s text, `after` is yours, and `phrases` holds the candidates with their scores. `at` is when the recording started, in your local time, and `build` is the LocalFlow build that wrote the row. `soundAfter` is how many seconds after the key went down the microphone first heard anything, and `textAfter` how many seconds after you stopped the final text was there. A second microphone adds its own entry to `recordings`. Its `startOffsetSeconds` is how long after the first one it came on, and is negative if it was earlier. If it was on but gave nothing to keep, `missingRecording` has its `microphone` and `why`: `silent`, `nothing arrived` or `no shared clock`. `microphone` can be empty if it wasn’t found or couldn’t start. A row with neither had no second microphone of its own, or that one was still finishing, or LocalFlow quit before it was done. LocalFlow scores both versions of each edit against the recording and gives it a `kind`:
 
 - `spelling` changes only capitals, punctuation or spacing.
 - `fix` fits the recording better than the old words.
@@ -98,7 +98,7 @@ Does Whisper’s second opinion help on other voices? Use an Apple silicon Mac w
 
 ### Set up the evaluator
 
-From the repository root, run these two commands once per Terminal session. They select the same locked Python environment as the [command-line engine](../README.md#transcribe-a-wav). The first evaluation downloads Whisper’s English spelling map. Omitting `--models` downloads and checks the [released pair](https://huggingface.co/alphaXiv/localflow) (4.08 GB) if needed.
+From the repository root, run these two commands once per Terminal session. They select the same locked Python environment as the [command-line engine](../Engine/recognize.py), which transcribes a file with `uv run --locked Engine/recognize.py --file sample.wav`. The first evaluation downloads Whisper’s English spelling map. Omitting `--models` downloads and checks the [released pair](https://huggingface.co/alphaXiv/localflow) (4.08 GB) if needed.
 
 ```sh
 uv sync --locked --script Engine/recognize.py

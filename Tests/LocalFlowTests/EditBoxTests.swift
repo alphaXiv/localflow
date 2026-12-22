@@ -33,8 +33,8 @@ final class EditBoxTests: XCTestCase {
 
         func paste() { pasted.append(clipboard.string(forType: .string) ?? "") }
 
-        func box() -> EditBox {
-            EditBox(folder: { self.saves ? self.folder : nil }, in: .init(
+        var surroundings: EditBox.Surroundings {
+            .init(
                 frontApp: { self.frontApp }, isSecure: { self.isSecure }, canPaste: { self.canPaste }, clipboard: clipboard,
                 pressPaste: { _ in
                     MainActor.assumeIsolated {
@@ -47,7 +47,14 @@ final class EditBoxTests: XCTestCase {
                 show: {
                     self.shown.append($1)
                     self.onShow()
-                }))
+                })
+        }
+
+        func box() -> EditBox {
+            let box = EditBox(folder: { self.saves ? self.folder : nil }, in: surroundings)
+            // A panel like this takes the real keyboard when a test sends it keys, even off the screen.
+            box.styleMask.remove(.nonactivatingPanel)
+            return box
         }
 
         var rows: [SavedDictation] {
@@ -365,7 +372,7 @@ final class EditBoxTests: XCTestCase {
             mac.takesPastes = true
             mac.paste()
         }
-        await EditBox.pastes?.value
+        await PasteOffer.latest?.value
         XCTAssertEqual(mac.pasted, ["see you at noon ", "bring bread "])
         XCTAssertEqual(mac.clipboard.string(forType: .string), "copied before")
         XCTAssertEqual(EditBox.unsent, [])
@@ -380,7 +387,7 @@ final class EditBoxTests: XCTestCase {
         await wait { mac.pastePresses == 1 }
         mac.clipboard.clearContents()
         mac.clipboard.setString("copied since", forType: .string)
-        await EditBox.pastes?.value
+        await PasteOffer.latest?.value
         XCTAssertEqual(EditBox.unsent, ["see you at noon"])
         XCTAssertEqual(mac.clipboard.string(forType: .string), "copied since")
         box.close()
@@ -1233,6 +1240,43 @@ final class EditBoxTests: XCTestCase {
     }
 
     @MainActor
+    func testWordsWithoutABoxAreOnlyPastedWhereTheyMayBe() async {
+        let mac = Mac(), app = mac.frontApp, untouched = mac.clipboard.changeCount
+        func paste(while isWanted: Bool = true) async -> PasteOffer.Outcome {
+            await withCheckedContinuation { result in
+                PasteOffer.paste("see you at noon", into: app, in: mac.surroundings, while: { isWanted }) { result.resume(returning: $0) }
+            }
+        }
+
+        mac.frontApp = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first
+        var outcome = await paste()
+        XCTAssertEqual(outcome, .otherApp)
+        mac.frontApp = app
+        mac.isSecure = true
+        outcome = await paste()
+        XCTAssertEqual(outcome, .secure)
+        mac.isSecure = false
+        mac.canPaste = false
+        outcome = await paste()
+        XCTAssertEqual(outcome, .unsent)
+        mac.canPaste = true
+        outcome = await paste(while: false)
+        XCTAssertEqual(outcome, .unsent)
+        XCTAssertEqual(mac.clipboard.changeCount, untouched)
+
+        outcome = await paste()
+        XCTAssertEqual(outcome, .taken)
+        XCTAssertEqual(mac.pasted, ["see you at noon "])
+        await PasteOffer.latest?.value
+        XCTAssertEqual(mac.clipboard.string(forType: .string), "copied before")
+
+        mac.takesPastes = false
+        outcome = await paste()
+        XCTAssertEqual(outcome, .ignored)
+        XCTAssertEqual(mac.clipboard.string(forType: .string), "copied before", "the words can't land any more")
+    }
+
+    @MainActor
     func testWithoutPermissionToPasteReturnCopies() throws {
         let mac = Mac(saves: false), box = mac.box()
         mac.canPaste = false
@@ -1260,6 +1304,60 @@ final class EditBoxTests: XCTestCase {
     }
 
     @MainActor
+    func testKeysChangeNothingWhileTheBoxListens() throws {
+        let box = Mac(saves: false).box()
+        dictate("see you at noon.", in: box)
+        box.listen()
+        box.write("And bring")
+        try type("x", in: box)
+        box.write("and bring bread")
+        XCTAssertEqual(box.text.string, "see you at noon. and bring bread")
+        box.close()
+    }
+
+    @MainActor
+    func testWordsThatNeverHadABoxAreKeptUntilTheyHaveBeenSeen() async throws {
+        let mac = Mac(), box = mac.box()
+        box.keep("bring a coat", pastedInto: "Notes")
+        XCTAssertTrue(box.isPasted)
+        XCTAssertFalse(box.isWaiting, "the next words can have a box of their own")
+
+        let other = mac.box()
+        other.keep("see you at noon")
+        XCTAssertTrue(other.isWaiting)
+        other.keep("bring a coat", pastedInto: "Notes")
+        XCTAssertTrue(other.isWaiting)
+        XCTAssertFalse(other.isPasted)
+        XCTAssertEqual(mac.shown, [])
+
+        other.reopen()
+        XCTAssertFalse(other.isWaiting)
+        try press(kVK_Return, "\r", in: other)
+        await wait { !mac.pasted.isEmpty }
+        XCTAssertEqual(mac.pasted, ["see you at noon "], "nothing that has arrived is pasted again")
+        XCTAssertEqual(mac.rows.count, 0, "there is no recording to save with them")
+    }
+
+    @MainActor
+    func testTheBeadStaysAfterTheWordsWhenQuestionsMoveThem() async throws {
+        try XCTSkipIf(NSScreen.screens.isEmpty, "Needs a display for the bead.")
+        let mac = Mac(saves: false), box = mac.box(), bar = RecordingBar(), words = "see you at noon"
+        box.onBead = { bar.cue($0, from: box) }
+        defer { box.close() }
+        box.listen()
+        bar.listen(handsFree: false, in: box)
+        bar.processing()
+        box.settle(words, phrases: [.init(samples: 3, text: words, candidates: [])], audio: .init(name: "Desk Mic", samples: [0, 0.5, -1]), began: .now)
+        bar.follow()
+        let before = bar.indicator.sim.rest
+
+        await box.consider(heard([(11, 15, "nine")]), on: 0, of: 0)
+        let after = bar.indicator.sim.rest
+        XCTAssertNotEqual(after, before)
+        XCTAssertEqual(NSPoint(x: after.x, y: after.y), box.beadPlace.center)
+    }
+
+    @MainActor
     func testDictatingAgainAddsAtTheCursorAndIsSavedOnItsOwn() async throws {
         let mac = Mac(), box = mac.box()
         dictate("Buy milk today.", in: box)
@@ -1277,7 +1375,7 @@ final class EditBoxTests: XCTestCase {
         // Return before the final words waits for them.
         box.onFinishRecording = {
             box.settle("and bred", phrases: [.init(samples: 2, text: "and bred", candidates: [])], audio: .init(name: "Desk Mic", samples: [1, 1]),
-                       began: .now)
+                       began: .now, textAfter: 0.4)
         }
         box.text.setSelectedRange(NSRange(location: 8, length: 0))
         box.listen()
@@ -1286,6 +1384,7 @@ final class EditBoxTests: XCTestCase {
         await wait { !mac.pasted.isEmpty }
         XCTAssertEqual(mac.pasted, ["Buy milk and bred today. "])
         XCTAssertEqual(mac.rows.map(\.after), ["Buy milk today.", "and bred"])
+        XCTAssertEqual(mac.rows.map(\.textAfter), [nil, 0.4])
         XCTAssertEqual(Set(mac.rows.map(\.box)).count, 1)
 
         await wait { box.isPasted }

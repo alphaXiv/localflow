@@ -35,7 +35,7 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var dictation: Dictation?
     /// The last one that began, even if it is over.
     private weak var newest: Dictation?
-    /// The box with the last finished dictation, kept so its words can be brought back.
+    /// The box with the last finished dictation, or with words that may be nowhere else, kept so they can be brought back.
     private var box: EditBox?
     private var pendingDraft: Task<Void, Never>?
     private var recognizer: Recognizer?
@@ -80,7 +80,7 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Task {
             // Return can start another one meanwhile.
             var last: Task<Void, Never>?
-            while last != EditBox.pastes { last = EditBox.pastes; await last?.value }
+            while last != PasteOffer.latest { last = PasteOffer.latest; await last?.value }
             sender.reply(toApplicationShouldTerminate: mayQuit())
         }
         return .terminateLater
@@ -328,7 +328,7 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
             defaults.set(options.secondMicrophoneUID, forKey: "secondMicrophone")
             defaults.set(options.lowercase, forKey: "lowercase")
             defaults.set(options.words, forKey: "words")
-            defaults.set(options.buildsDataset, forKey: "saveDictations")
+            defaults.set(options.buildsDataset, forKey: "buildsDataset")
             listener.toggle = options.toggle
             listener.hold = options.hold
             updateFnAction()
@@ -406,6 +406,8 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let take = Dictation(mic: mic, target: target, words: DictationWords(DictationWords.entries(in: settings.options.words)))
         dictation = take
         newest = take
+        // The card makes way for this dictation.
+        if let words = bar.heldWords { keep(words) }
         settings.issue = nil
         settings.secondMicrophone = nil
         settings.state = .recording
@@ -475,6 +477,11 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return box
     }
 
+    private func keep(_ words: String, pastedInto app: String? = nil) {
+        if box?.isWaiting != true { box = makeBox() }
+        box?.keep(words, pastedInto: app)
+    }
+
     private var canReopen: Bool { box.map { !$0.isOpen && !$0.text.string.isEmpty } ?? false }
 
     @objc private func reopen() { box?.reopen() }
@@ -510,10 +517,12 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard var opinion = await secondOpinion(on: spoken, in: sound, for: box) else { return false }
 
             for doubt in opinion.doubts.indices {
-                let opens = phrase == 0 && opinion.doubts[doubt].start == 0
+                // Alone, the listeners began every phrase with a capital.
+                let context = opinion.doubts[doubt].start > 0 ? DictationWords.Context()
+                    : phrase == 0 ? take.wordContext : .init(beforeCaret: box.sentence(before: phrase, of: index))
                 for reading in opinion.doubts[doubt].readings.indices {
                     let words = opinion.doubts[doubt].readings[reading].text
-                    opinion.doubts[doubt].readings[reading].text = styled(words, for: take, opening: opens)
+                    opinion.doubts[doubt].readings[reading].text = styled(words, for: take, after: context)
                 }
             }
             await box.consider(opinion, on: phrase, of: index)
@@ -546,19 +555,19 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             if let result {
                 take.phrases += result.phrases
-                await show(result.text, for: take, consumed: result.consumed)
+                await show(result.text, for: take, joint: result.joint, consumed: result.consumed)
             }
         }
     }
 
     /// The engine's words as they are typed or shown.
-    private func styled(_ words: String, for take: Dictation, opening: Bool = true, final: Bool = true) -> String {
-        take.words.format(words, after: opening ? take.wordContext : .init(), lowercase: settings.options.lowercase, final: final)
+    private func styled(_ words: String, for take: Dictation, after context: DictationWords.Context? = nil, final: Bool = true) -> String {
+        take.words.format(words, after: context ?? take.wordContext, lowercase: settings.options.lowercase, final: final)
     }
 
-    private func show(_ words: String, for take: Dictation, consumed: Int = 0, partial: Bool = false) async {
+    private func show(_ words: String, for take: Dictation, joint: String? = nil, consumed: Int = 0, partial: Bool = false) async {
         guard dictation === take,
-              let next = take.rolling.append(words, consumed: consumed, partial: partial) else { return }
+              let next = take.rolling.append(words, joint: joint, consumed: consumed, partial: partial) else { return }
         let text = styled(next, for: take, final: false)
         let inserted = await take.draft?.update(text)
         guard dictation === take else { return }
@@ -590,6 +599,7 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func finish() {
         guard settings.state == .recording, let take = dictation, let engine = recognizer else { return }
+        let ended = ContinuousClock.now
         settings.state = .transcribing
         bar.processing()
         take.box?.takeKeyboard()
@@ -630,7 +640,7 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         take.box?.abandon()
                         bar.notice("No speech detected")
                     } else {
-                        settle(styled(words, for: take), audio: audio, for: take)
+                        settle(styled(words, for: take), audio: audio, for: take, textAfter: (.now - ended) / .seconds(1))
                         bar.follow()
                     }
                 } catch {
@@ -639,10 +649,13 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     settings.state = .failed
                     bar.hide()
                     settings.issue = "Transcription stopped. Reload the models and try again."
-                    if dictation === take, take.box != nil, !take.rolling.visible.isEmpty {
-                        settle(styled(take.rolling.visible, for: take), audio: audio, for: take,
-                               problem: "Transcription stopped early. Check for missing words before you paste.")
+                    let words = styled(take.rolling.visible, for: take), isWanted = dictation === take && !words.isEmpty
+                    let problem = "Transcription stopped early. Check for missing words before you paste."
+                    if isWanted, take.box != nil {
+                        settle(words, audio: audio, for: take, problem: problem)
                     } else {
+                        // Words typed into a field stay there.
+                        if isWanted, take.draft?.text.isEmpty != false { bar.offer(words, reason: problem) }
                         take.box?.abandon()
                         showSettings()
                     }
@@ -651,7 +664,7 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func settle(_ text: String, audio: Microphone.Audio, for take: Dictation, problem: String? = nil) {
+    private func settle(_ text: String, audio: Microphone.Audio, for take: Dictation, textAfter: Double? = nil, problem: String? = nil) {
         guard let box = take.box else { return }
         let second = take.secondAudio.map { recording in
             Task {
@@ -667,7 +680,7 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         self.box = box
-        guard let index = box.settle(text, phrases: take.phrases, audio: audio, began: take.began,
+        guard let index = box.settle(text, phrases: take.phrases, audio: audio, began: take.began, textAfter: textAfter,
                                      second: second, problem: problem) else { return }
         Task {
             // An engine that stopped has nobody left to listen.
@@ -685,13 +698,6 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
         await take.search?.value
         guard dictation === take else { return }
         let text = styled(words, for: take)
-        guard let target = take.target else {
-            let reason = AXIsProcessTrusted()
-                ? "LocalFlow couldn’t access a text field. Copy your text to paste it yourself."
-                : "Copy your text or enable automatic paste in LocalFlow settings."
-            bar.offer(text, reason: reason)
-            return
-        }
         if let draft = take.draft, draft.state == .interrupted || !draft.text.isEmpty {
             let updated = await draft.update(text)
             guard dictation === take else { return }
@@ -703,13 +709,31 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
-        let delivery = await target.insert(text, pasteOnly: take.draft?.state == .preview)
-        guard settings.state == .transcribing else { return }
+        let delivery = await take.target?.insert(text, pasteOnly: take.draft?.state == .preview)
+        guard dictation === take else { return }
+        let reason: String
         switch delivery {
-        case .inserted, .posted: bar.done()
-        case .changed: bar.offer(text, reason: "Couldn’t verify the cursor. Copy your text to keep it.")
-        case .unconfirmed: bar.offer(text, reason: "Check your document before pasting again.")
+        case .inserted, .posted: return bar.done()
+        case .unconfirmed: return bar.offer(text, reason: "Check your document before pasting again.")
+        case .changed: reason = "Couldn’t verify the cursor. Copy your text to keep it."
+        case nil: reason = AXIsProcessTrusted()
+            ? "LocalFlow couldn’t access a text field. Copy your text to paste it yourself."
+            : "Copy your text or enable automatic paste in LocalFlow settings."
         }
+        // Finder makes a file of any text pasted into it, and words never belong in a password field.
+        guard take.app?.bundleIdentifier != "com.apple.finder", Destination.focused()?.secure != true else {
+            return bar.offer(text, reason: reason)
+        }
+
+        // LocalFlow can't see the cursor, but the app may know where it is.
+        let outcome = await withCheckedContinuation { result in
+            PasteOffer.paste(text, into: take.app, in: .init(), while: { self.dictation === take }) { result.resume(returning: $0) }
+        }
+        guard dictation === take else { return }
+        guard outcome == .taken else { return bar.offer(text, reason: reason) }
+        // An app can read the words and put them nowhere.
+        keep(text, pastedInto: take.app?.localizedName ?? "the app")
+        bar.done()
     }
 }
 
@@ -754,6 +778,8 @@ private final class Dictation {
     var isWireless = false
     var second: Microphone?
     var secondAudio: Task<Microphone.Audio, Never>?
+    /// The app in front when it began.
+    let app = NSWorkspace.shared.frontmostApplication
     var target: Destination?
     var draft: LiveDraft?
     var search: Task<Void, Never>?

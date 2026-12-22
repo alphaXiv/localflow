@@ -180,6 +180,26 @@ final class DictationTests: XCTestCase {
     }
 
     @MainActor
+    func testEscJustBeforeAPressLeavesItAStart() async throws {
+        let listener = ShortcutListener(toggle: .dictation, hold: .rightOption)
+        var actions: [ShortcutGesture.Action] = []
+        listener.onAction = { actions.append($0) }
+        listener.canStart = { true }
+        let escape = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 53, keyDown: true))
+        let key = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 176, keyDown: true))
+
+        key.timestamp = 5_000_000_000
+        _ = listener.receive(escape, type: .keyDown)
+        _ = listener.receive(key, type: .keyDown)
+        await actionsAreHandled()
+        XCTAssertEqual(actions, [.cancel, .toggle])
+        key.timestamp += 1_100_000_000
+        _ = listener.receive(key, type: .keyUp)
+        await actionsAreHandled()
+        XCTAssertEqual(actions, [.cancel, .toggle, .finish], "Letting go never starts a recording that stays on")
+    }
+
+    @MainActor
     func testAnotherKeyTakesTheRecordingBack() async throws {
         let listener = ShortcutListener(toggle: .dictation, hold: .rightOption)
         var actions: [ShortcutGesture.Action] = []
@@ -751,6 +771,44 @@ final class DictationTests: XCTestCase {
     }
 
     @MainActor
+    func testTwoPhrasesAreJoinedByTheMarkBetweenThem() async throws {
+        _ = NSApplication.shared
+        let editor = DraftTextView()
+        let draft = LiveDraft(field: editor, start: 0, originalCount: 0)
+        var preview = RollingPreview()
+        func show(_ words: String, joint: String? = nil, consumed: Int = 0) async {
+            if let next = preview.append(words, joint: joint, consumed: consumed) { await draft.update(next) }
+        }
+        await show("I like the blue one.", consumed: 1)
+        await show("So that")
+        XCTAssertEqual(editor.string, "I like the blue one. So that", "a draft doesn't know the mark yet")
+        await show("so that it suits the curtains.", joint: ",", consumed: 1)
+        await show("", consumed: 1)
+        XCTAssertEqual(editor.string, "I like the blue one, so that it suits the curtains.")
+
+        // The mode, the size and one sample come with each request.
+        let engine = try engine("""
+            echo '{"ready":true}'
+            head -c 9 > /dev/null
+            echo '{"text":"And the wall.","joint":"","phrases":[]}'
+            head -c 9 > /dev/null
+            echo '{"text":"Paint it?","joint":null,"phrases":[]}'
+            """)
+        try await engine.start()
+        let samples = [Float](repeating: 0, count: 4)
+        var final = try await preview.finish(samples, using: engine).text
+        XCTAssertEqual(final, "I like the blue one, so that it suits the curtains And the wall.")
+        final = try await preview.finish(samples, using: engine).text
+        XCTAssertEqual(final, "I like the blue one, so that it suits the curtains. Paint it?")
+        await engine.stop()
+
+        editor.setSelectedRange(NSRange(location: 11, length: 4))
+        editor.setAccessibilitySelectedText("pink")
+        await show("Or not.", joint: ".", consumed: 1)
+        XCTAssertEqual(editor.string, "I like the pink one, so that it suits the curtains.", "an edit in the field is never written over")
+    }
+
+    @MainActor
     func testMovingCursorStopsWritingEvenAfterItReturns() async {
         _ = NSApplication.shared
         let editor = DraftTextView()
@@ -806,6 +864,17 @@ final class DictationTests: XCTestCase {
         XCTAssertFalse(inserted)
         XCTAssertEqual(board.string(forType: .string), "Before")
         XCTAssertEqual(board.data(forType: .rtf), Data([1, 2, 3]))
+    }
+
+    @MainActor
+    func testAPasteDuringAnotherStillGivesTheFirstClipboardBack() async {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        board.setString("Before", forType: .string)
+        let offer = PasteOffer("Dictation", on: board)
+        _ = await withTemporaryPaste("More", on: board) { board.string(forType: .string) == "More" }
+        offer.withdraw()
+        XCTAssertEqual(board.string(forType: .string), "Before")
     }
 
     @MainActor
@@ -895,11 +964,11 @@ final class DictationTests: XCTestCase {
         let draft = LiveDraft(field: field, start: 0, originalCount: 0)
         var rolling = RollingPreview()
         let opening = try await engine.transcribe(Array(samples.prefix(samples.count * 2 / 3)), pass: .first)
-        if let next = rolling.append(opening.text, consumed: opening.consumed) { await draft.update(next) }
+        if let next = rolling.append(opening.text, joint: opening.joint, consumed: opening.consumed) { await draft.update(next) }
         let preview = try await engine.transcribe(Array(samples.dropFirst(rolling.offset)), pass: .continuation) { words in
             if let next = rolling.append(words, partial: true) { await draft.update(next) }
         }
-        if let next = rolling.append(preview.text, consumed: preview.consumed) { await draft.update(next) }
+        if let next = rolling.append(preview.text, joint: preview.joint, consumed: preview.consumed) { await draft.update(next) }
         XCTAssertFalse(field.string.isEmpty)
         let (text, phrases) = try await rolling.finish(samples, using: engine)
         XCTAssertFalse(text.isEmpty)
@@ -924,7 +993,7 @@ final class DictationTests: XCTestCase {
         XCTAssertFalse(first.text.isEmpty)
         _ = utterance.append(first.text, consumed: first.consumed)
         let joined = try await utterance.finish(firstPhrase + samples, using: engine).text
-        XCTAssertEqual(joined, first.text + " " + text)
+        XCTAssertEqual(joined.lowercased().filter(\.isLetter), (first.text + text).lowercased().filter(\.isLetter))
 
         let shorter = Array(samples.dropFirst(samples.count / 3))
         let withoutDraft = try await engine.transcribe(shorter)

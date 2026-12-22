@@ -22,7 +22,7 @@ struct SettingsState: Codable, Equatable {
         var lowercase = UserDefaults.standard.bool(forKey: "lowercase")
         var words = UserDefaults.standard.string(forKey: "words") ?? "LocalFlow"
         /// Opens each dictation in a box, and keeps what is pasted from it.
-        var buildsDataset = UserDefaults.standard.bool(forKey: "saveDictations")
+        var buildsDataset = UserDefaults.standard.bool(forKey: "buildsDataset")
 
         /// The microphone to record beside `main`, or nil if there is nothing to record.
         func secondInput(beside main: String?, builtIn: String? = Microphone.builtIn) -> String? {

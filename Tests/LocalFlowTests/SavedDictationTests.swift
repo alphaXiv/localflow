@@ -39,6 +39,19 @@ final class SavedDictationTests: XCTestCase {
         XCTAssertEqual(kind("great", "terrible idea", nil), .reworded)
     }
 
+    func testAnotherReadingStartsWithASmallLetterWhereThePhraseDoes() {
+        let cases = [("So that it matches.", "I like it, so that it matches.", ["though", "I", "Sothis"]),
+                     ("So that it matches.", "I like it. So that it matches.", ["Though", "I", "Sothis"]),
+                     ("iPhones too.", "I like it. iPhones too.", ["Though", "I", "Sothis"]),
+                     ("Clara too.", "I like it, Clara too.", ["Though", "I", "Sothis"])]
+        for (second, wrote, readings) in cases {
+            let phrases = ["I like it.", second].map { Recognizer.Phrase(samples: 1, text: $0, candidates: []) }
+            let row = SavedDictation(box: UUID(), at: .now, app: nil, audio: .init(), phrases: phrases, wrote: wrote)
+            let context = DictationWords.Context(beforeCaret: row.sentence(before: 1))
+            XCTAssertEqual(["Though", "I", "sothis"].map { DictationWords(["Sothis"]).format($0, after: context) }, readings, wrote)
+        }
+    }
+
     func testPhrasesAreFoundAfterTheListOfWordsChangedThem() async {
         let phrases = ["I moved quill", "pad to the bright box.", "Then lunch,", "at the peer."].enumerated().map {
             Recognizer.Phrase(samples: $0 + 1, text: $1, candidates: [])
