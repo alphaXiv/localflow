@@ -38,11 +38,23 @@ enum Trigger: Int, CaseIterable, Identifiable, Codable {
 }
 
 struct ShortcutGesture {
-    enum Action { case toggle, waitForHold, beginHold, endHold, cancelHold, tap, cancel }
-    private enum State { case idle, tapping, pending, started, holding }
+    enum Action { case toggle, waitForHold, beginHold, endHold, cancelHold, tap, cancel, reopen, paste }
+    private enum State { case idle, tapping, pending, started, holding, reopening }
     private var state = State.idle
 
-    mutating func change(key: Int?, down: Bool, toggle: Trigger, hold: Trigger) -> Action? {
+    /// With `reopens`, a tap of either key brings the last dictation back.
+    mutating func change(key: Int?, down: Bool, toggle: Trigger, hold: Trigger, reopens: Bool = false) -> Action? {
+        let isDictationKey = key == toggle.rawValue || key == hold.rawValue
+        if reopens, down, isDictationKey, state == .idle {
+            state = .reopening
+            return nil
+        }
+        if state == .reopening {
+            // Shift can come up first.
+            if key == 56 || key == 60 { return nil }
+            state = .idle
+            return isDictationKey && !down ? .reopen : nil
+        }
         if down {
             if key == 53 {
                 state = .idle
@@ -73,7 +85,7 @@ struct ShortcutGesture {
             switch was {
             case .holding: return .endHold
             case .pending, .started: return .tap
-            case .idle, .tapping: return nil
+            case .idle, .tapping, .reopening: return nil
             }
         }
         return nil
@@ -88,7 +100,7 @@ struct ShortcutGesture {
         case .started:
             state = .holding
             return nil
-        case .idle, .tapping, .holding:
+        case .idle, .tapping, .holding, .reopening:
             return nil
         }
     }
@@ -100,11 +112,16 @@ final class ShortcutListener {
     private var source: CFRunLoopSource?
     private var gesture = ShortcutGesture()
     private var captured = Set<Int>()
-    private var filtering = false
+    /// Whether keys can be kept from other apps.
+    var filtering = false
     private var pending: Task<Void, Never>?
     var toggle: Trigger
     var hold: Trigger
     var onAction: (ShortcutGesture.Action) -> Void = { _ in }
+    /// Whether Return and Esc belong to a box that is listening without the keyboard.
+    var ownsReturn: () -> Bool = { false }
+    /// Whether ⇧ with a dictation key has something to bring back.
+    var canReopen: () -> Bool = { false }
 
     init(toggle: Trigger, hold: Trigger) {
         self.toggle = toggle
@@ -182,26 +199,35 @@ final class ShortcutListener {
             if down && event.getIntegerValueField(.keyboardEventAutorepeat) != 0 {
                 return captured.contains(key)
             }
-            if !down && key != Trigger.dictation.rawValue { return false }
+            if !down && key != Trigger.dictation.rawValue { return captured.remove(key) != nil }
+            let plain = event.flags.isDisjoint(with: [.maskControl, .maskCommand, .maskAlternate, .maskShift])
+            if filtering, plain, [36, 76, 53].contains(key), ownsReturn() {
+                captured.insert(key)
+                if key == 53 { break }
+                Task { onAction(.paste) }
+                return true
+            }
         default:
             return false
         }
 
         let systemKey = key == Trigger.fn.rawValue || key == Trigger.dictation.rawValue
+        let modifiers = event.flags.intersection([.maskControl, .maskCommand, .maskAlternate, .maskShift])
+        let isShifted = event.flags.contains(.maskShift) && event.flags.isDisjoint(with: [.maskControl, .maskCommand])
+        let reopens = isShifted && down && (key == toggle.rawValue || key == hold.rawValue) && canReopen()
         let consume: Bool
         if systemKey && down {
-            let modified = !event.flags.intersection([.maskControl, .maskCommand, .maskAlternate, .maskShift]).isEmpty
-            consume = !modified && (key == toggle.rawValue || key == hold.rawValue)
+            consume = (modifiers.isEmpty || reopens) && (key == toggle.rawValue || key == hold.rawValue)
             if consume { captured.insert(key) }
         } else {
-            consume = systemKey && captured.remove(key) != nil
+            consume = down && captured.contains(key) || systemKey && captured.remove(key) != nil
         }
 
         // A click during a hold picks where the words go, so the hold keeps counting.
         let click = key == 1000 || key == 1001
         if (down && !click) || key == hold.rawValue { pending?.cancel() }
         let input = systemKey && !consume ? nil : key
-        guard let action = gesture.change(key: input, down: down, toggle: toggle, hold: hold) else { return consume }
+        guard let action = gesture.change(key: input, down: down, toggle: toggle, hold: hold, reopens: reopens) else { return consume }
         if action == .waitForHold {
             pending = Task {
                 for _ in 0..<2 {

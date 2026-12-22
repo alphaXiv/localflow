@@ -1,20 +1,57 @@
 import AVFoundation
 
-// Session changes and sample delivery share one serial queue, including across rapid restarts.
+/// Session changes and sample delivery share one serial queue, including across rapid restarts.
 final class Microphone: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
-    private static let queue = DispatchQueue(label: "org.alphaxiv.localflow.microphone", qos: .userInitiated)
-    private var session: AVCaptureSession?
-    private var samples: [Float] = []
+    static let mainQueue = DispatchQueue(label: "org.alphaxiv.localflow.microphone", qos: .userInitiated)
+    /// A phone can take seconds to connect, and the main microphone must not wait for it.
+    static let secondQueue = DispatchQueue(label: "org.alphaxiv.localflow.second-microphone", qos: .userInitiated)
 
-    enum Event { case level(CGFloat, Int), unavailable, disconnected }
+    struct Audio: Sendable {
+        var name = ""
+        var samples: [Float] = []
+        /// When the first sample was heard and the last one ended, on the Mac's own clock.
+        var start = CMTime.invalid, end = CMTime.invalid
+        /// The raw `AVCaptureDevice.MicrophoneMode` in use.
+        var mode: Int?
+
+        /// Longer than the samples if some were lost.
+        var seconds: Double? {
+            let seconds = (end - start).seconds
+            return seconds.isFinite ? seconds : nil
+        }
+
+        /// Whether 40 ms are louder than −55 dBFS. A click is shorter, and a muted microphone is quieter.
+        var hasSound: Bool {
+            let block = sampleRate / 50
+            let loud = stride(from: 0, through: samples.count - block, by: block).lazy.filter { start in
+                samples[start..<start + block].reduce(0) { $0 + $1 * $1 } / Float(block) > 3.16e-6
+            }
+            return Array(loud.prefix(2)).count == 2
+        }
+
+        enum Problem: String, Codable { case nothingArrived = "nothing arrived", silent, noSharedClock = "no shared clock" }
+
+        /// Why this can't be kept beside the main recording, or nil if it can.
+        func problem(beside main: Audio) -> Problem? {
+            samples.isEmpty ? .nothingArrived : !hasSound ? .silent : (start - main.start).isNumeric ? nil : .noSharedClock
+        }
+    }
+
+    private let queue: DispatchQueue
+    private var starting: DispatchWorkItem?
+    private var session: AVCaptureSession?
+    private var audio = Audio()
+
+    enum Event { case started(String), level(CGFloat, Int), unavailable, disconnected }
     private let report: @MainActor @Sendable (Microphone, Event) -> Void
 
-    init(report: @escaping @MainActor @Sendable (Microphone, Event) -> Void) {
+    init(on queue: DispatchQueue = Microphone.mainQueue, report: @escaping @MainActor @Sendable (Microphone, Event) -> Void) {
+        self.queue = queue
         self.report = report
     }
 
     func start(uid: String) {
-        Self.queue.async { [self] in
+        let starting = DispatchWorkItem { [self] in
             let device = uid.isEmpty ? AVCaptureDevice.default(for: .audio) : AVCaptureDevice(uniqueID: uid)
             guard let device, device.hasMediaType(.audio), device.isConnected,
                   let input = try? AVCaptureDeviceInput(device: device) else {
@@ -22,6 +59,7 @@ final class Microphone: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, 
                 return
             }
 
+            audio.name = device.localizedName
             let capture = AVCaptureSession()
             let output = AVCaptureAudioDataOutput()
             output.audioSettings = [
@@ -29,7 +67,7 @@ final class Microphone: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, 
                 AVLinearPCMBitDepthKey: 32, AVLinearPCMIsFloatKey: true, AVLinearPCMIsBigEndianKey: false,
                 AVLinearPCMIsNonInterleaved: false
             ]
-            output.setSampleBufferDelegate(self, queue: Self.queue)
+            output.setSampleBufferDelegate(self, queue: queue)
             guard capture.canAddInput(input), capture.canAddOutput(output) else {
                 Task { @MainActor in report(self, .unavailable) }
                 return
@@ -42,7 +80,11 @@ final class Microphone: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, 
             center.addObserver(self, selector: #selector(disconnected), name: AVCaptureDevice.wasDisconnectedNotification, object: device)
             center.addObserver(self, selector: #selector(disconnected), name: AVCaptureSession.runtimeErrorNotification, object: capture)
             capture.startRunning()
+            audio.mode = AVCaptureDevice.activeMicrophoneMode.rawValue
+            Task { @MainActor in report(self, .started(device.uniqueID)) }
         }
+        self.starting = starting
+        queue.async(execute: starting)
     }
 
     @objc private func disconnected() {
@@ -51,17 +93,20 @@ final class Microphone: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, 
 
     func preview(from offset: Int) async -> [Float] {
         await withCheckedContinuation { continuation in
-            Self.queue.async { [self] in
-                continuation.resume(returning: Array(samples.dropFirst(offset)))
+            queue.async { [self] in
+                continuation.resume(returning: Array(audio.samples.dropFirst(offset)))
             }
         }
     }
 
-    func stop(_ completion: (@MainActor @Sendable ([Float]) -> Void)? = nil) {
-        Self.queue.async { [self] in
+    func stop(_ completion: (@MainActor @Sendable (Audio) -> Void)? = nil) {
+        // Behind a microphone that is slow to connect, this one may not have had its turn. Now it needs none.
+        starting?.cancel()
+        starting = nil
+        queue.async { [self] in
             NotificationCenter.default.removeObserver(self)
             if let completion {
-                Task { @MainActor [samples] in completion(samples) }
+                Task { @MainActor [audio] in completion(audio) }
             }
             session?.stopRunning()
             session = nil
@@ -69,16 +114,19 @@ final class Microphone: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, 
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        dispatchPrecondition(condition: .onQueue(Self.queue))
-        guard session != nil else { return }
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard let session else { return }
         do {
             try sampleBuffer.withAudioBufferList { buffers, _ in
                 let block = UnsafeBufferPointer<Float>(buffers[0])
                 guard !block.isEmpty else { return }
-                samples.append(contentsOf: block)
+                let start = sampleBuffer.presentationTimeStamp, clock = session.synchronizationClock
+                if audio.samples.isEmpty { audio.start = clock?.convertTime(start, to: CMClock.hostTimeClock) ?? .invalid }
+                audio.end = clock?.convertTime(start + sampleBuffer.duration, to: CMClock.hostTimeClock) ?? .invalid
+                audio.samples.append(contentsOf: block)
                 let rms = sqrt(block.reduce(Float.zero) { $0 + $1 * $1 } / Float(block.count))
                 let level = CGFloat(min(1, max(0, (20 * log10(max(rms, 0.00001)) + 56) / 45)))
-                Task { @MainActor [count = samples.count] in report(self, .level(level, count)) }
+                Task { @MainActor [count = audio.samples.count] in report(self, .level(level, count)) }
             }
         } catch {
             disconnected()

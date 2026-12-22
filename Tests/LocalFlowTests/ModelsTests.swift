@@ -18,10 +18,10 @@ private func response(_ request: URLRequest, _ bytes: String, range: String? = n
 @MainActor
 final class ModelsTests: XCTestCase {
     private let contents = URL.temporaryDirectory.appending(path: UUID().uuidString)
-    private var cache: URL { contents.appending(path: "cache") }
+    private var cache: URL { contents.appending(path: "Library/Application Support/LocalFlow/Models") }
 
     private func fixture(version: String = revision, hashes: String = manifest) throws {
-        addTeardownBlock { [contents] in try FileManager.default.removeItem(at: contents) }
+        addTeardownBlock { [contents] in try? FileManager.default.removeItem(at: contents) }
         let resources = contents.appending(path: "Resources")
         try FileManager.default.createDirectory(at: resources, withIntermediateDirectories: true)
         let plist = try PropertyListEncoder().encode([
@@ -31,12 +31,67 @@ final class ModelsTests: XCTestCase {
         try Data(hashes.utf8).write(to: resources.appending(path: "models.sha256"))
     }
 
-    func testBundledModelsNeedNoMetadata() async throws {
-        let bundled = contents.appending(path: "Resources/Models")
-        try FileManager.default.createDirectory(at: bundled, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: contents) }
-        let root = try await Models.prepare(contents: contents) { XCTAssertEqual($0, 1) }
-        XCTAssertEqual(root.path, bundled.path)
+    func testBuildsWithTheSameWeightsShareAFolderAndOthersGetTheirOwn() async throws {
+        try fixture()
+        XCTAssertFalse(try Models.isAccepted(revision, contents: contents, cache: cache))
+        let first = try await Models.install(contents: contents, cache: cache) { try response($0, "abc") } progress: { _ in }
+
+        let newer = String(repeating: "b", count: 40)
+        try fixture(version: newer)
+        XCTAssertTrue(try Models.isAccepted(newer, contents: contents, cache: cache))
+        let second = try await Models.install(contents: contents, cache: cache) { _ in
+            throw URLError(.notConnectedToInternet)
+        } progress: { _ in }
+        XCTAssertEqual(first, second)
+
+        try fixture(version: newer, hashes: manifest.replacingOccurrences(of: "model.", with: "other."))
+        XCTAssertFalse(try Models.isAccepted(newer, contents: contents, cache: cache))
+        let other = try await Models.install(contents: contents, cache: cache) { try response($0, "abc") } progress: { _ in }
+        XCTAssertNotEqual(first, other)
+        XCTAssertEqual(try Data(contentsOf: first.appending(path: "qwen/model.safetensors")), Data("abc".utf8))
+    }
+
+    func testTheBuildScriptFillsTheFolderTheAppLooksForAndNeverReplacesIt() async throws {
+        try fixture(hashes: manifest + manifest.replacingOccurrences(of: "qwen", with: "whisper"))
+        for folder in ["bin", "Resources/qwen", "Resources/whisper"] {
+            try FileManager.default.createDirectory(at: contents.appending(path: folder), withIntermediateDirectories: true)
+        }
+        try Data("abc".utf8).write(to: contents.appending(path: "Resources/qwen/model.safetensors"))
+        // The script ends where it would compile.
+        let compiler = contents.path + "/bin/swift", compiles: Int32 = 42
+        try Data("#!/bin/sh\nexit \(compiles)\n".utf8).write(to: URL(filePath: compiler))
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: compiler)
+
+        func build() throws -> Int32 {
+            let script = Process()
+            script.executableURL = URL(filePath: #filePath).deletingLastPathComponent().appending(path: "../../Scripts/build.sh")
+            script.environment = ["HOME": contents.path, "PATH": "\(contents.path)/bin:/usr/bin:/bin",
+                                  "LOCALFLOW_MODELS": contents.path + "/Resources"]
+            script.standardOutput = FileHandle.nullDevice
+            script.standardError = FileHandle.nullDevice
+            try script.run()
+            script.waitUntilExit()
+            return script.terminationStatus
+        }
+
+        let weights = contents.appending(path: "Resources/whisper/model.safetensors")
+        try Data("bad".utf8).write(to: weights)
+        XCTAssertEqual(try build(), 1)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: cache.path), [])
+        try Data("abc".utf8).write(to: weights)
+        XCTAssertEqual(try build(), compiles)
+        XCTAssertEqual(try build(), compiles)
+
+        let root = try await Models.install(contents: contents, cache: cache) { _ in
+            throw URLError(.notConnectedToInternet)
+        } progress: { _ in }
+        let installed = root.appending(path: "whisper/model.safetensors")
+        XCTAssertEqual(try Data(contentsOf: installed), Data("abc".utf8))
+
+        try Data("bad".utf8).write(to: installed)
+        XCTAssertEqual(try build(), 1)
+        XCTAssertEqual(try Data(contentsOf: installed), Data("bad".utf8))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: cache.path), [root.lastPathComponent])
     }
 
     func testResumeAfterInterruptionThenReopenOffline() async throws {
@@ -53,6 +108,9 @@ final class ModelsTests: XCTestCase {
         } catch let error as URLError {
             XCTAssertEqual(error.code, .networkConnectionLost)
         }
+        // The folder an earlier version left behind looks the same, so it is finished too and never downloaded again.
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: cache.path), [revision])
+        XCTAssertTrue(try Models.isAccepted(revision, contents: contents, cache: cache))
 
         var progress: [Double] = []
         let root = try await Models.install(contents: contents, cache: cache) { request in
@@ -80,8 +138,22 @@ final class ModelsTests: XCTestCase {
         }
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
         try Data("bad".utf8).write(to: file)
-        _ = try await Models.install(contents: contents, cache: cache) { try response($0, "abc") } progress: { _ in }
-        XCTAssertEqual(try Data(contentsOf: file), Data("abc".utf8))
+        let root = try await Models.install(contents: contents, cache: cache) { try response($0, "abc") } progress: { _ in }
+        XCTAssertEqual(try Data(contentsOf: root.appending(path: "qwen/model.safetensors")), Data("abc".utf8))
+    }
+
+    func testRetryDownloadsOnlyDamagedFiles() async throws {
+        try fixture(hashes: manifest + manifest.replacingOccurrences(of: "qwen", with: "whisper"))
+        let root = try await Models.install(contents: contents, cache: cache) { try response($0, "abc") } progress: { _ in }
+        let damaged = root.appending(path: "whisper/model.safetensors")
+        try Data("bad".utf8).write(to: damaged)
+
+        let repaired = try await Models.install(contents: contents, cache: cache, checking: true) { request in
+            XCTAssertTrue(request.url?.path.hasSuffix("whisper/model.safetensors") == true)
+            return try response(request, "abc")
+        } progress: { _ in }
+        XCTAssertEqual(repaired, root)
+        XCTAssertEqual(try Data(contentsOf: damaged), Data("abc".utf8))
     }
 
     func testTruncatedRangeIsNotAppended() async throws {

@@ -10,22 +10,27 @@ contents="$app/Contents"
 resources="$contents/Resources"
 mkdir -p "$contents/Helpers" "$contents/MacOS" "$resources" "$work/LocalFlow.iconset"
 cp -X Info.plist "$contents"
-cp -X Engine/recognize.py Engine/models.sha256 "$resources"
+cp -X Engine/recognize.py Engine/spellings.json Engine/models.sha256 "$resources"
 cp -RX Notices "$resources"
 
 if [[ -n ${LOCALFLOW_MODELS:-} ]]; then
-    plutil -remove LocalFlowModelRepo "$contents/Info.plist"
-    plutil -remove LocalFlowModelRevision "$contents/Info.plist"
-    mkdir -p "$resources/Models"/{qwen,whisper}
-    while read -r hash path; do
-        cp -X "$LOCALFLOW_MODELS/$path" "$resources/Models/$path"
-    done < Engine/models.sha256
     if [[ -f "$LOCALFLOW_MODELS/models.sha256" ]]; then
-        (cd "$resources/Models" && export LC_ALL=C && shasum -a 256 qwen/* whisper/*) > "$resources/models.sha256"
-        cmp "$LOCALFLOW_MODELS/models.sha256" "$resources/models.sha256"
-    else
-        (cd "$resources/Models" && shasum -a 256 -c ../models.sha256)
+        cp -X "$LOCALFLOW_MODELS/models.sha256" "$resources"
+        plutil -remove LocalFlowModelRevision "$contents/Info.plist"
     fi
+
+    models="$HOME/Library/Application Support/LocalFlow/Models/$(shasum -a 256 < "$resources/models.sha256" | cut -c 1-64)"
+    if [[ ! -d "$models" ]]; then
+        mkdir -p "${models%/*}"
+        copy=$(mktemp -d "$models.XXXXXXXX")
+        trap 'rm -rf -- "$work" "$copy"' EXIT
+        cp -cRL "$LOCALFLOW_MODELS"/{qwen,whisper} "$copy"
+        (cd "$copy" && shasum -a 256 -c) < "$resources/models.sha256"
+        # If another build gets here first, mv would put one folder inside the other. This fails instead.
+        perl -e 'exit !rename shift, shift' "$copy" "$models" || [[ -d "$models" ]]
+    fi
+    (cd "$models" && shasum -a 256 --status -c) < "$resources/models.sha256" ||
+        { echo "The models in $models are damaged. Delete that folder and build again." >&2; exit 1; }
 elif [[ -n ${LOCALFLOW_HF_REVISION:-} ]]; then
     [[ ${LOCALFLOW_HF_REPO:-} =~ ^[a-zA-Z0-9_-]+/[a-zA-Z0-9._-]+$ && ${LOCALFLOW_HF_REVISION:-} =~ ^[0-9a-f]{40}$ ]] ||
         { echo 'Set LOCALFLOW_HF_REPO and a full 40-character LOCALFLOW_HF_REVISION.' >&2; exit 1; }

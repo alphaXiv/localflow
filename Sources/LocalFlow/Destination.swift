@@ -229,6 +229,22 @@ struct Destination: DraftField {
         return current.selection == nil && characterCount == 0
     }
 
+    var wordsContext: DictationWords.Context {
+        guard !secure, let selection, selection.location > 0, !IsSecureEventInputEnabled(),
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+              let current = Self.selectedRange(Self.read(kAXSelectedTextRangeAttribute, in: field)),
+              current.location == selection.location, current.length == selection.length else { return .init() }
+
+        let length = min(current.location, 32)
+        var range = CFRange(location: current.location - length, length: length)
+        var value: CFTypeRef?
+        guard let parameter = AXValueCreate(.cfRange, &range),
+              AXUIElementCopyParameterizedAttributeValue(field, kAXStringForRangeParameterizedAttribute as CFString,
+                                                          parameter, &value) == .success,
+              let preceding = value as? String, preceding.utf16.count == length else { return .init() }
+        return .init(beforeCaret: preceding)
+    }
+
     /// `atEnd` when no text follows the caret on its line.
     var trailingCaret: (bounds: NSRect, atEnd: Bool)? {
         guard let current = refocused(), var selection = current.selection, selection.length == 0,

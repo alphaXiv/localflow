@@ -5,6 +5,7 @@ struct Preferences: View {
     @ObservedObject var host: SettingsWindow
     @Environment(\.colorScheme) private var scheme
     @State private var devices: [AVCaptureDevice] = []
+    @State private var confirmingDelete = false
 
     private var flow: SettingsState { host.flow }
 
@@ -56,6 +57,8 @@ struct Preferences: View {
                 }
             }
 
+            group("Your words") { YourWords(list: options.words) }
+
             group("Permissions") {
                 permission("Microphone", "Required to record your voice", granted: flow.microphoneAllowed, button: "Allow") {
                     host.send(.microphone)
@@ -90,19 +93,7 @@ struct Preferences: View {
             .disabled(!flow.shortcutsAllowed || flow.state == .recording || flow.state == .transcribing)
 
             group("General") {
-                HStack {
-                    Text("Microphone")
-                    Spacer()
-                    Picker("Microphone", selection: options.microphoneUID) {
-                        Text("System Default").tag("")
-                        ForEach(devices, id: \.uniqueID) { device in
-                            Text(device.localizedName).tag(device.uniqueID)
-                        }
-                        if !flow.options.microphoneUID.isEmpty, !devices.contains(where: { $0.uniqueID == flow.options.microphoneUID }) {
-                            Text("Unavailable").tag(flow.options.microphoneUID)
-                        }
-                    }.labelsHidden().frame(width: 190)
-                }
+                input("Microphone", options.microphoneUID, none: "System Default")
                 Divider()
                 Toggle(isOn: options.lowercase) {
                     HStack { Text("Use lowercase text"); Spacer() }
@@ -110,6 +101,36 @@ struct Preferences: View {
                 Divider()
                 Toggle(isOn: Binding(get: { flow.login }, set: { host.send(.login($0)) })) {
                     HStack { Text("Open at login"); Spacer() }
+                }
+                Divider()
+                Toggle(isOn: options.check) {
+                    HStack {
+                        details("Check before pasting", "Opens each dictation in a box to edit. Press Return to paste it.")
+                        Spacer()
+                    }
+                }
+                Divider()
+                Toggle(isOn: options.save) {
+                    HStack {
+                        details("Save for training",
+                                "Pressing Return also keeps the recording, its text and your edits in LocalFlowData/dictations in your home folder.")
+                        Spacer()
+                    }
+                }.disabled(!flow.options.check)
+                input("Second microphone", options.secondMicrophoneUID, none: "Off").disabled(!flow.options.check || !flow.options.save)
+                if flow.options.secondInput != nil, let result = flow.secondMicrophone {
+                    Text(result).font(.callout).foregroundStyle(.secondary)
+                }
+                if flow.saved {
+                    HStack {
+                        Button("Open Folder") { host.send(.openSaved) }
+                        Button("Delete All…") { confirmingDelete = true }
+                    }
+                    .confirmationDialog("Delete all saved dictations?", isPresented: $confirmingDelete) {
+                        Button("Delete All", role: .destructive) { host.send(.deleteSaved) }
+                    } message: {
+                        Text("This deletes the dictations folder, with every recording and its text. You can’t undo this.")
+                    }
                 }
             }
             .toggleStyle(.switch)
@@ -161,6 +182,20 @@ struct Preferences: View {
         }
     }
 
+    private func input(_ label: String, _ uid: Binding<String>, none: String) -> some View {
+        HStack {
+            Text(label)
+            Spacer()
+            Picker(label, selection: uid) {
+                Text(none).tag("")
+                ForEach(devices, id: \.uniqueID) { Text($0.localizedName).tag($0.uniqueID) }
+                if !uid.wrappedValue.isEmpty, !devices.contains(where: { $0.uniqueID == uid.wrappedValue }) {
+                    Text("Unavailable").tag(uid.wrappedValue)
+                }
+            }.labelsHidden().frame(width: 190)
+        }
+    }
+
     private func permission(_ label: String, _ help: String, granted: Bool, button: String = "Open Settings", action: @escaping () -> Void) -> some View {
         HStack {
             details(label, help)
@@ -178,7 +213,7 @@ struct Preferences: View {
     private func details(_ label: String, _ help: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(label)
-            Text(help).font(.callout).foregroundStyle(.secondary)
+            Text(help).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
     }
 

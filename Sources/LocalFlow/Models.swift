@@ -2,29 +2,31 @@ import CryptoKit
 import Foundation
 
 enum Models {
-    static func prepare(
-        contents: URL, progress: @escaping @MainActor @Sendable (Double) -> Void
-    ) async throws -> URL {
-        let bundled = contents.appending(path: "Resources/Models")
-        var directory: ObjCBool = false
-        if FileManager.default.fileExists(atPath: bundled.path, isDirectory: &directory), directory.boolValue {
-            await progress(1)
-            return bundled
-        }
+    static let cache = URL.applicationSupportDirectory.appending(path: "LocalFlow/Models")
+    static let session = URLSession(configuration: .ephemeral, delegate: HTTPSOnly(), delegateQueue: nil)
 
-        let session = URLSession(configuration: .ephemeral, delegate: HTTPSOnly(), delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
-        return try await install(
-            contents: contents, cache: URL.applicationSupportDirectory.appending(path: "LocalFlow/Models"),
-            download: { try await session.download(for: $0) }, progress: progress
-        )
+    /// Every build with the same list of checksums uses this folder. It appears once all its files have passed.
+    private static func folder(contents: URL, cache: URL) throws -> URL {
+        cache.appending(path: try checksum(contents.appending(path: "Resources/models.sha256")))
     }
 
+    /// Only an accepted download or `Scripts/build.sh` creates these folders.
+    static func isAccepted(_ revision: String, contents: URL, cache: URL = cache) throws -> Bool {
+        let folders = [try folder(contents: contents, cache: cache), cache.appending(path: revision)]
+        return folders.contains { FileManager.default.fileExists(atPath: $0.path) }
+    }
+
+    /// With `checking`, files that were ready are checked again, and only damaged ones are downloaded.
     static func install(
-        contents: URL, cache: URL,
-        download: @Sendable (URLRequest) async throws -> (URL, URLResponse),
+        contents: URL, cache: URL = cache, checking: Bool = false,
+        download: @Sendable (URLRequest) async throws -> (URL, URLResponse) = { try await session.download(for: $0) },
         progress: @MainActor @Sendable (Double) -> Void
     ) async throws -> URL {
+        let manager = FileManager.default
+        let folder = try folder(contents: contents, cache: cache)
+        let isReady = manager.fileExists(atPath: folder.path)
+        if isReady, !checking { return folder }
+
         let info = try Data(contentsOf: contents.appending(path: "Info.plist"))
         let manifest = try String(contentsOf: contents.appending(path: "Resources/models.sha256"), encoding: .utf8)
         guard let keys = try PropertyListSerialization.propertyList(from: info, format: nil) as? [String: Any],
@@ -46,14 +48,17 @@ enum Models {
         }
         guard !files.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
 
-        let manager = FileManager.default
+        if isReady {
+            try? manager.removeItem(at: root)
+            try manager.moveItem(at: folder, to: root)
+        }
         for (index, (digest, path)) in files.enumerated() {
             try Task.checkCancellation()
             await progress(Double(index) / Double(files.count))
 
             let file = root.appending(path: path)
             if manager.fileExists(atPath: file.path) {
-                if try matches(file, digest) { continue }
+                if try checksum(file) == digest { continue }
                 try manager.removeItem(at: file)
             }
 
@@ -62,18 +67,19 @@ enum Models {
             try await fetch(source.appending(path: path), into: partial, download: download) { fraction in
                 await progress((Double(index) + fraction) / Double(files.count))
             }
-            guard try matches(partial, digest) else {
+            guard try checksum(partial) == digest else {
                 try manager.removeItem(at: partial)
                 throw URLError(.cannotDecodeContentData)
             }
             try manager.moveItem(at: partial, to: file)
         }
 
+        try manager.moveItem(at: root, to: folder)
         await progress(1)
-        return root
+        return folder
     }
 
-    private static func matches(_ file: URL, _ digest: String) throws -> Bool {
+    private static func checksum(_ file: URL) throws -> String {
         let input = try FileHandle(forReadingFrom: file)
         defer { try? input.close() }
         var hash = SHA256()
@@ -81,7 +87,7 @@ enum Models {
             try Task.checkCancellation()
             hash.update(data: block)
         }
-        return hash.finalize().map { String(format: "%02x", $0) }.joined() == digest
+        return hash.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     private static func fetch(
@@ -133,7 +139,7 @@ enum Models {
         }
     }
 
-    private final class HTTPSOnly: NSObject, URLSessionTaskDelegate {
+    final class HTTPSOnly: NSObject, URLSessionTaskDelegate {
         func urlSession(
             _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
             newRequest request: URLRequest

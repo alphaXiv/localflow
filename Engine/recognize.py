@@ -10,6 +10,7 @@
 # ///
 import argparse
 import hashlib
+import io
 import json
 import math
 import os
@@ -19,14 +20,17 @@ import select
 import sys
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 import mlx.core as mx
 import numpy as np
 from mlx_audio.stt import load
 from mlx_audio.stt.models.qwen3_asr.qwen3_asr import _get_feat_extract_output_lengths
 from mlx_whisper.audio import HOP_LENGTH, N_SAMPLES, SAMPLE_RATE, log_mel_spectrogram, pad_or_trim
+from mlx_whisper.decoding import DecodingOptions, DecodingTask
 from mlx_whisper.load_models import load_model
 from mlx_whisper.tokenizer import get_tokenizer
+from transformers.models.whisper.english_normalizer import EnglishTextNormalizer
 
 _FILLERS = ("hmm", "mm", "mhm", "mmm", "uh", "um")
 
@@ -326,7 +330,25 @@ def _beam_decode_qwen(
     return results
 
 
-def _encode_window(whisper_model, mel):
+class _Interrupted(Exception):
+    pass
+
+
+def _give_way():
+    """Anything on stdin is about a newer dictation, which comes first."""
+    if select.select([sys.stdin], [], [], 0)[0]:
+        raise _Interrupted
+
+
+class _GiveWay:
+    """Decoding calls this filter before every token."""
+
+    def apply(self, logits, tokens):
+        _give_way()
+        return logits
+
+
+def _encode_window(whisper_model, mel, *, gives_way=False):
     import mlx.nn as nn
 
     enc = whisper_model.encoder
@@ -334,6 +356,9 @@ def _encode_window(whisper_model, mel):
     x = x + enc._positional_embedding[: x.shape[1]]
     for block in enc.blocks:
         x, _, _ = block(x)
+        if gives_way:
+            mx.eval(x)
+            _give_way()
     return enc.ln_post(x)
 
 
@@ -373,24 +398,36 @@ def _turbo_forced_score(
     return [float(x) for x in scores.tolist()]
 
 
-def recognize(audio, qwen, whisper, tokenizer, emit=None, proposal=()) -> tuple[str, str]:
-    """Return Qwen’s first choice and the final choice from the same candidate list."""
+def _turbo_transcript(whisper_model, audio: np.ndarray) -> str:
+    """What Whisper writes by itself. Unlike the scorer, it hears the full 30-second window."""
+    mel = log_mel_spectrogram(pad_or_trim(mx.array(audio)), n_mels=whisper_model.dims.n_mels)[None].astype(mx.float16)
+    features = _encode_window(whisper_model, mel, gives_way=True)
+    task = DecodingTask(whisper_model, DecodingOptions(language="en", without_timestamps=True, suppress_blank=False))
+    task.logit_filters.append(_GiveWay())
+    return _guard_transcript(task.run(features)[0].text, len(audio) / SAMPLE_RATE)
+
+
+def recognize(audio, qwen, whisper, tokenizer, emit=None, proposal=()) -> tuple[str, str, list[dict]]:
+    """Return Qwen’s first choice, the final choice and the scored candidates both came from."""
     if not len(audio) or np.max(np.abs(audio)) < 1e-4:
-        return "", ""
+        return "", "", []
 
     beams = _beam_decode_qwen(qwen, audio, emit=emit, proposal=proposal)
     if not beams:
-        return "", ""
+        return "", "", []
 
     texts = [_guard_transcript(text, len(audio) / SAMPLE_RATE) for _, text in beams]
+    candidates = [{"text": text, "qwen": round(score, 4)} for (score, _), text in zip(beams, texts)]
     if len({tuple(_norm_words(text)) for text in texts}) == 1:
-        return texts[0], texts[0]
+        return texts[0], texts[0], candidates
 
     scores = _turbo_forced_score(whisper, tokenizer, audio, texts)
+    for candidate, score in zip(candidates, scores):
+        candidate["whisper"] = round(score, 4)
     combined = [q + score for (q, _), score in zip(beams, scores)]
     best = max(range(len(texts)), key=combined.__getitem__)
     final = texts[best] if combined[best] - combined[0] > 0.05 else texts[0]
-    return texts[0], final
+    return texts[0], final, candidates
 
 
 def pause_cut(audio):
@@ -427,6 +464,7 @@ def draft(audio, qwen, emit, preview):
 
 def transcribe(audio, preview, qwen, whisper, tokenizer, replies, proposal=()):
     parts = []
+    phrases = []
     last_update = 0.0
 
     def emit(tokens, *, complete=False):
@@ -456,14 +494,171 @@ def transcribe(audio, preview, qwen, whisper, tokenizer, replies, proposal=()):
 
         if preview:
             proposal = preview.tokens
-        _, text = recognize(audio[:cut], qwen, whisper, tokenizer, emit if replies else None, proposal)
+        _, text, candidates = recognize(audio[:cut], qwen, whisper, tokenizer, emit if replies else None, proposal)
         proposal = ()
+        phrases.append({"samples": cut, "text": text, "candidates": candidates})
         if preview:
-            return {"text": text, "consumed": cut}
+            return {"text": text, "consumed": cut, "phrases": phrases}
         if text:
             parts.append(text)
         audio = audio[cut:]
-    return {"text": " ".join(parts)}
+    return {"text": " ".join(parts), "phrases": phrases}
+
+
+_NORMALIZE = EnglishTextNormalizer(json.loads(Path(__file__).with_name("spellings.json").read_text()))
+_CLOSE_SCORE = 0.10
+_NEARBY_WORDS = 2
+
+
+def _sounds(text):
+    return [word for word in _NORMALIZE(text).split() if any(c.isalnum() for c in word)]
+
+
+def _changes(old, new):
+    """The fewest word edits, neighbours joined, as (start, end, new start, new end)."""
+    head = len(os.path.commonprefix([old, new]))
+    old, new = old[head:], new[head:]
+    costs = [list(range(len(new) + 1))]
+    for y, word in enumerate(old, 1):
+        row = [y]
+        for x, other in enumerate(new, 1):
+            row.append(min(costs[-1][x - 1] + (word != other), costs[-1][x] + 1, row[-1] + 1))
+        costs.append(row)
+
+    changes = []
+    y, x = len(old), len(new)
+    while y or x:
+        end, new_end = y, x
+        if y and x and costs[y][x] == costs[y - 1][x - 1] + (old[y - 1] != new[x - 1]):
+            y, x = y - 1, x - 1
+            if old[y] == new[x]:
+                continue
+        elif y and costs[y][x] == costs[y - 1][x] + 1:
+            y -= 1
+        else:
+            x -= 1
+
+        if changes and changes[-1][0] == end and changes[-1][2] == new_end:
+            _, end, _, new_end = changes.pop()
+        changes.append((y, end, x, new_end))
+    return [tuple(head + index for index in change) for change in reversed(changes)]
+
+
+def _spoken(text):
+    """The words as they sound, and the stretch of text each was written as."""
+    written = re.finditer(r"[\"'“‘(\[]*(\S+?)[.,!?;:…\"'”’)\]]*(?!\S)", text)
+    alone = [(word, match.span(1)) for match in written for word in _sounds(match[1])]
+    words = _sounds(text)
+
+    # “twenty five” only sounds like “25” as a whole, so both words are its place.
+    places = []
+    matched = 0
+    for start, end, first, last in _changes([word for word, _ in alone], words):
+        places += [place for _, place in alone[matched:start]]
+        group = [place for _, place in alone[start:end] or alone[max(start - 1, 0):][:1]]
+        places += [(group[0][0], group[-1][1])] * (last - first)
+        matched = end
+    return words, places + [place for _, place in alone[matched:]]
+
+
+class Reading(NamedTuple):
+    who: str
+    text: str
+    words: list
+    places: list
+    changes: list
+    gap: float | None
+
+    @property
+    def raises_doubt(self):
+        return self.gap is None or self.gap < _CLOSE_SCORE
+
+    def across(self, index, after):
+        """Where the gap before a shown word falls in this reading, or None inside a change or a written word."""
+        shift = 0
+        for start, end, _, new_end in self.changes:
+            if start < index < end:
+                return None
+            if end < index or end == index and (start < index or after):
+                shift = new_end - end
+        return None if _splits(self.places, index + shift) else index + shift
+
+
+def _splits(places, index):
+    return 0 < index < len(places) and places[index - 1] == places[index]
+
+
+def _marks(words, readings):
+    """The stretches of words worth checking. Nearby ones become one question."""
+    close = sorted(
+        (start, end) for reading in readings if reading.raises_doubt
+        for start, end, first, last in reading.changes
+        if "".join(words[start:end]) != "".join(reading.words[first:last])
+    )
+    marks = []
+    for start, end in close:
+        if marks and start - marks[-1][1] <= _NEARBY_WORDS:
+            marks[-1][1] = max(end, marks[-1][1])
+        else:
+            marks.append([start, end])
+    return marks
+
+
+def _readings(words, candidates, heard):
+    """Listeners first, then the candidates with how much less likely than the shown words each one is."""
+    same = [c["qwen"] for c in candidates if "".join(_sounds(c["text"])) == "".join(words)]
+    shown = max(same, default=candidates[0]["qwen"])
+
+    sources = [(who, text, None) for who, text in heard.items()]
+    sources += [("qwen", c["text"], max(0.0, shown - c["qwen"])) for c in candidates]
+    readings = []
+    for who, text, gap in sources:
+        said, places = _spoken(text)
+        if not said:
+            continue  # Whoever wrote nothing offers no other words.
+        readings.append(Reading(who, text, said, places, _changes(words, said), gap))
+    return readings
+
+
+def doubts(text, candidates, heard):
+    """Each place worth checking in the text, with every other reading of it and who heard that."""
+    words, places = _spoken(text)
+    readings = _readings(words, candidates, heard)
+    close = [reading for reading in readings if reading.raises_doubt]
+
+    found = []
+    for start, end in _marks(words, readings):
+        # Widen to whole written words, in the text and in the readings that raised the doubt.
+        while True:
+            before = start, end
+            if _splits(places, start) or any(r.across(start, False) is None for r in close):
+                start -= 1
+            if _splits(places, end) or any(r.across(end, True) is None for r in close):
+                end += 1
+            if (start, end) == before:
+                break
+
+        others = {}
+        for reading in readings:
+            first, last = reading.across(start, False), reading.across(end, True)
+            if first is None or last is None:
+                continue
+            sound = "".join(reading.words[first:last])
+            if sound == "".join(words[start:end]):
+                continue
+            written = reading.text[reading.places[first][0]:reading.places[last - 1][1]] if first < last else ""
+            other = others.setdefault(sound, {"text": written, "who": []})
+            if reading.who not in other["who"]:
+                other["who"].append(reading.who)
+            if reading.gap is not None:
+                other["gap"] = round(min(reading.gap, other.get("gap", reading.gap)), 4)
+
+        found.append({
+            "start": places[start][0] if start < end else places[start - 1][1] if start else 0,
+            "end": places[end - 1][1] if end else 0,
+            "readings": list(others.values()),
+        })
+    return found
 
 
 def released_models():
@@ -536,7 +731,10 @@ def main():
     mx.clear_cache()
     replies.write('{"ready":true}\n')
 
-    stream = sys.stdin.buffer
+    # Each writes a finished phrase again by itself. Where one disagrees, the words are worth checking.
+    listeners = {"whisper": lambda audio: _turbo_transcript(whisper, audio)}
+    # Reading ahead would hide the next request from `select`.
+    stream = io.BufferedReader(sys.stdin.buffer.raw, 1)
     preview = None
     while mode := stream.read(1):
         if mode == b"X":
@@ -546,7 +744,7 @@ def main():
         if mode == b"S":
             continue
         header = stream.read(4)
-        if len(header) != 4 or mode not in (b"D", b"C", b"F"):
+        if len(header) != 4 or mode not in (b"D", b"C", b"F", b"W", b"T"):
             break
 
         proposal = ()
@@ -554,7 +752,7 @@ def main():
             if preview:
                 proposal = preview.tokens
             preview = None
-        elif mode == b"D" or preview is None:
+        elif mode == b"D" or (mode == b"C" and preview is None):
             preview = Draft()
 
         size = int.from_bytes(header, "little")
@@ -563,11 +761,25 @@ def main():
             break
         audio = np.frombuffer(samples, dtype="<f4")
         try:
+            if mode == b"W":
+                # How well each text fits the recording. The texts follow it as sized JSON.
+                texts = json.loads(stream.read(int.from_bytes(stream.read(4), "little")))
+                replies.write(json.dumps({"scores": _turbo_forced_score(whisper, tokenizer, audio, texts)}) + "\n")
+                continue
+            if mode == b"T":
+                # What the listeners make of a finished phrase, which follows the recording as sized JSON.
+                phrase = json.loads(stream.read(int.from_bytes(stream.read(4), "little")))
+                heard = {who: listen(audio) for who, listen in listeners.items()}
+                found = doubts(phrase["text"], phrase["candidates"], heard)
+                replies.write(json.dumps({"heard": heard, "doubts": found}) + "\n")
+                continue
             result = transcribe(audio, preview, qwen, whisper, tokenizer, replies, proposal)
             if result.get("consumed"):
                 preview = None
             replies.write(json.dumps(result) + "\n")
             del result
+        except _Interrupted:
+            replies.write('{"interrupted":true}\n')
         except Exception:
             preview = None
             replies.write('{"error":true}\n')

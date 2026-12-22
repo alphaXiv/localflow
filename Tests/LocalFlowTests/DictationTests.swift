@@ -11,14 +11,37 @@ final class DictationTests: XCTestCase {
                 mic.stop()
                 return
             }
-            mic.stop { samples in
-                XCTAssertTrue(samples.isEmpty)
+            mic.stop { audio in
+                XCTAssertTrue(audio.samples.isEmpty)
                 stopped.fulfill()
             }
         }
 
         mic.start(uid: UUID().uuidString)
         await fulfillment(of: [stopped], timeout: 5)
+    }
+
+    func testTheMainMicrophoneNeverWaitsForTheSecond() async {
+        let connected = DispatchSemaphore(value: 0)
+        Microphone.secondQueue.async { connected.wait() }
+        let secondStopped = expectation(description: "The second microphone stopped")
+        let second = Microphone(on: Microphone.secondQueue) { _, _ in XCTFail("Started after its dictation was over") }
+        second.start(uid: UUID().uuidString)
+        second.stop { _ in secondStopped.fulfill() }
+
+        let answered = expectation(description: "The main microphone answered")
+        let main = Microphone { _, _ in answered.fulfill() }
+        main.start(uid: UUID().uuidString)
+        await fulfillment(of: [answered], timeout: 5)
+        connected.signal()
+        await fulfillment(of: [secondStopped], timeout: 5)
+    }
+
+    func testAClickOrAMutedMicrophoneIsNoSound() {
+        let muted = [Float](repeating: 0.0001, count: 16_000)
+        XCTAssertFalse(Microphone.Audio().hasSound)
+        XCTAssertFalse(Microphone.Audio(samples: muted + [1] + muted).hasSound)
+        XCTAssertTrue(Microphone.Audio(samples: muted + [Float](repeating: 0.01, count: 960)).hasSound)
     }
 
     @MainActor
@@ -41,6 +64,52 @@ final class DictationTests: XCTestCase {
         }
         await Task.yield()
         XCTAssertEqual(actions, [.toggle, .toggle])
+    }
+
+    @MainActor
+    func testReturnAndEscBelongToABoxThatListensWithoutTheKeyboard() async throws {
+        let listener = ShortcutListener(toggle: .dictation, hold: .rightOption)
+        var actions: [ShortcutGesture.Action] = []
+        listener.onAction = { actions.append($0) }
+        func press(_ code: CGKeyCode, _ flags: CGEventFlags = []) throws -> [Bool] {
+            try [true, false].map { down in
+                let event = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down))
+                event.flags = flags
+                return listener.receive(event, type: down ? .keyDown : .keyUp)
+            }
+        }
+
+        listener.ownsReturn = { true }
+        XCTAssertEqual(try press(36), [false, false], "Return would reach the app as well")
+        listener.filtering = true
+        XCTAssertEqual(try press(36), [true, true])
+        XCTAssertEqual(try press(53), [true, true])
+        XCTAssertEqual(try press(36, .maskCommand), [false, false])
+        listener.ownsReturn = { false }
+        XCTAssertEqual(try press(36), [false, false])
+        await Task.yield()
+        XCTAssertEqual(actions, [.paste, .cancel])
+    }
+
+    @MainActor
+    func testShiftWithADictationKeyReopensWhenThereIsSomethingToReopen() async throws {
+        let listener = ShortcutListener(toggle: .dictation, hold: .rightOption)
+        var actions: [ShortcutGesture.Action] = []
+        listener.onAction = { actions.append($0) }
+        let key = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 96, keyDown: true))
+        key.flags = .maskShift
+        let shift = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 56, keyDown: false))
+        shift.flags = []
+
+        XCTAssertFalse(listener.receive(key, type: .keyDown))
+        XCTAssertFalse(listener.receive(key, type: .keyUp))
+        listener.canReopen = { true }
+        XCTAssertTrue(listener.receive(key, type: .keyDown))
+        XCTAssertFalse(listener.receive(shift, type: .flagsChanged), "Shift can come up first")
+        key.flags = []
+        XCTAssertTrue(listener.receive(key, type: .keyUp))
+        await Task.yield()
+        XCTAssertEqual(actions, [.reopen])
     }
 
     @MainActor
@@ -623,6 +692,61 @@ final class DictationTests: XCTestCase {
         XCTAssertEqual(board.string(forType: .string), "New copy")
     }
 
+    /// A stand-in for the engine that runs a shell script.
+    private func engine(_ script: String) throws -> Recognizer {
+        let contents = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: contents) }
+        let python = contents.appending(path: "Resources/Python/bin/python3")
+        try FileManager.default.createDirectory(at: python.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("#!/bin/sh\n\(script)\n".utf8).write(to: python)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: python.path)
+        return Recognizer(contents: contents, models: contents, patience: .milliseconds(200))
+    }
+
+    func testAnEngineThatStopsAnsweringIsStopped() async throws {
+        // As the app does at launch. A write to an engine that has gone then fails instead of ending the process.
+        signal(SIGPIPE, SIG_IGN)
+        let started = ContinuousClock.now
+        let loading = try engine("exec sleep 30")
+        do {
+            try await loading.start(within: .milliseconds(200))
+            XCTFail("The engine was never ready.")
+        } catch {}
+
+        let stuck = try engine("echo '{\"ready\":true}'\nexec sleep 30")
+        try await stuck.start()
+        do {
+            // More than a pipe holds, so the request itself gets stuck.
+            _ = try await stuck.transcribe([Float](repeating: 0, count: 20_000))
+            XCTFail("The engine never answered.")
+        } catch {}
+        XCTAssertLessThan(ContinuousClock.now - started, .seconds(5))
+        await stuck.stop()
+    }
+
+    func testASecondOpinionCanGiveWayToANewDictation() async throws {
+        let phrase = Recognizer.Phrase(samples: 1, text: "Hello there.", candidates: [])
+        // The mode, both sizes and one sample come with the phrase.
+        let request = try JSONEncoder().encode(phrase).count + 13
+        let engine = try engine("""
+            echo '{"ready":true}'
+            head -c \(request) > /dev/null
+            echo '{"interrupted":true}'
+            head -c \(request) > /dev/null
+            echo '{"heard":{"whisper":"Hi there."},"doubts":[{"start":0,"end":5,"readings":[{"text":"Hi","who":["whisper"]}]}]}'
+            """)
+        try await engine.start()
+        let interrupted = try await engine.secondOpinion(on: phrase, in: [0])
+        XCTAssertNil(interrupted)
+
+        let answer = try await engine.secondOpinion(on: phrase, in: [0])
+        let opinion = try XCTUnwrap(answer)
+        XCTAssertEqual(opinion.heard, ["whisper": "Hi there."])
+        XCTAssertEqual(opinion.doubts.map(\.end), [5])
+        XCTAssertEqual(opinion.doubts.first?.readings.map(\.text), ["Hi"])
+        await engine.stop()
+    }
+
     @MainActor
     func testPackagedRecognizer() async throws {
         let environment = ProcessInfo.processInfo.environment
@@ -632,7 +756,7 @@ final class DictationTests: XCTestCase {
         let contents = URL(fileURLWithPath: path).appending(path: "Contents")
         let data = try Data(contentsOf: URL(fileURLWithPath: audio))
         let samples = data.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
-        let models = try await Models.prepare(contents: contents) { _ in }
+        let models = try await Models.install(contents: contents) { _ in }
         let engine = Recognizer(contents: contents, models: models)
         try await engine.start()
 
@@ -646,8 +770,12 @@ final class DictationTests: XCTestCase {
         }
         if let next = rolling.append(preview.text, consumed: preview.consumed) { await draft.update(next) }
         XCTAssertFalse(field.string.isEmpty)
-        let text = try await rolling.finish(samples, using: engine)
+        let (text, phrases) = try await rolling.finish(samples, using: engine)
         XCTAssertFalse(text.isEmpty)
+        XCTAssertEqual(phrases.reduce(rolling.offset) { $0 + $1.samples }, samples.count)
+        XCTAssertTrue(phrases.allSatisfy { phrase in phrase.candidates.contains { $0.text == phrase.text } })
+        let scores = try await engine.score(samples, against: [text, "Seven purple elephants sang loudly."])
+        XCTAssertGreaterThan(scores[0], scores[1])
         await draft.expectUpdate(text)
         XCTAssertEqual(field.string, text)
         if let expected = environment["LOCALFLOW_TEST_TEXT"] {
@@ -664,7 +792,7 @@ final class DictationTests: XCTestCase {
         XCTAssertGreaterThan(first.consumed, 0)
         XCTAssertFalse(first.text.isEmpty)
         _ = utterance.append(first.text, consumed: first.consumed)
-        let joined = try await utterance.finish(firstPhrase + samples, using: engine)
+        let joined = try await utterance.finish(firstPhrase + samples, using: engine).text
         XCTAssertEqual(joined, first.text + " " + text)
 
         let shorter = Array(samples.dropFirst(samples.count / 3))

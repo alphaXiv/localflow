@@ -386,6 +386,9 @@ final class RecordingBarTests: XCTestCase {
             host.flow.shortcutsAllowed = granted || name == "paste"
             host.flow.microphoneAllowed = host.flow.shortcutsAllowed || name == "shortcuts"
             host.flow.pasteAllowed = granted
+            host.flow.options.check = granted
+            host.flow.options.save = granted
+            host.flow.saved = granted
             host.flow.state = state
             host.flow.issue = state == .failed ? "Couldn’t load the speech models. If Retry fails, reinstall LocalFlow." : nil
             let window = NSWindow(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: false)

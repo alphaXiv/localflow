@@ -311,6 +311,14 @@ struct MarkSim {
         if !reduced { ring = (0.03, false) }
     }
 
+    /// The words are in another app: a check appears at the caret there.
+    mutating func land(at point: V2, stem: V2, unit: Double) {
+        self = MarkSim(reduced: reduced)
+        place(at: point, stem: stem, unit: unit)
+        phase = .done
+        (amber.value, amber.target) = (1, 1)
+    }
+
     /// Starts already visible and moving, so the first frame answers the key press.
     private mutating func place(at point: V2, stem: V2, unit: Double) {
         (x.value, x.target, y.value, y.target) = (point.x, point.x, point.y, point.y)

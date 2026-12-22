@@ -15,6 +15,7 @@ final class RecordingBar: NSPanel {
             }
         }
     }
+    private weak var box: EditBox?
     private var handsFree = false
     private var motion: OverlayMotion?
     private var displayLink: CADisplayLink?
@@ -53,6 +54,12 @@ final class RecordingBar: NSPanel {
         announce("Listening")
     }
 
+    /// The words go into `box`, so only the bead is shown.
+    func listen(handsFree: Bool, in box: EditBox) {
+        self.box = box
+        listen(handsFree: handsFree, at: nil)
+    }
+
     func meter(_ level: CGFloat) {
         indicator.meter(level)
     }
@@ -75,7 +82,25 @@ final class RecordingBar: NSPanel {
         follow()
     }
 
-    private func follow() {
+    /// What became of the words in `box`. A bead that is busy with another dictation stays with that one.
+    func cue(_ cue: EditBox.BeadCue, from box: EditBox) {
+        guard self.box === box else { return }
+        switch cue {
+        case .scatter(let places): return indicator.scatter(to: places)
+        case .check: indicator.complete()
+        case .leave: indicator.dismiss()
+        }
+        self.box = nil
+    }
+
+    /// The words went into another app, so a check shows at its caret.
+    func land(at target: Destination) {
+        guard !indicator.isActive, let caret = target.trailingCaret,
+              let place = place(after: caret.bounds, atEnd: caret.atEnd) else { return }
+        indicator.land(at: place)
+    }
+
+    func follow() {
         if let place = caretPlace {
             if card?.live == true { dismiss() }
             indicator.follow(place)
@@ -85,6 +110,7 @@ final class RecordingBar: NSPanel {
     }
 
     private var caretPlace: DictationIndicator.Place? {
+        if let box { return box.beadPlace }
         guard let caret = target?.trailingCaret else { return nil }
         return place(after: caret.bounds, atEnd: caret.atEnd)
     }
@@ -112,12 +138,21 @@ final class RecordingBar: NSPanel {
 
     func cancel() {
         target = nil
+        box = nil
         indicator.cancel()
         dismiss()
     }
 
+    /// Says why a dictation didn't start, on a card unless one is still holding text.
+    func refuse(_ reason: String) {
+        handsFree = false
+        if card == nil, let place = openCard() { indicator.begin(at: place, handsFree: false) }
+        notice(reason)
+    }
+
     func notice(_ message: String) {
         target = nil
+        box = nil
         indicator.notice(message)
         announce(message)
     }
@@ -138,6 +173,7 @@ final class RecordingBar: NSPanel {
 
     func hide() {
         target = nil
+        box = nil
         indicator.dismiss()
         dismiss()
     }
@@ -410,19 +446,32 @@ final class TranscriptCard: NSView {
 }
 
 /// Dissolves text into the card at an edge that more of it lies beyond.
-private final class EdgeFades: NSView {
+final class EdgeFades: NSView {
+    private let color: NSColor
+    private let depth: CGFloat
+    private let radius: CGFloat
     var strengths = (top: CGFloat(0), bottom: CGFloat(0)) {
         didSet { if strengths != oldValue { needsDisplay = true } }
     }
 
+    /// `radius` rounds the top corners.
+    init(_ color: NSColor = .windowBackgroundColor, depth: CGFloat = 22, radius: CGFloat = 0) {
+        self.color = color
+        self.depth = depth
+        self.radius = radius
+        super.init(frame: .zero)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override func draw(_ dirtyRect: NSRect) {
-        let depth = min(22, bounds.height / 2)
+        NSBezierPath(roundedRect: NSRect(x: 0, y: -radius, width: bounds.width, height: bounds.height + radius), xRadius: radius, yRadius: radius).addClip()
+        let depth = min(depth, bounds.height / 2)
         let edges = [(strengths.top, NSRect(x: 0, y: bounds.maxY - depth, width: bounds.width, height: depth), CGFloat(-90)),
                      (strengths.bottom, NSRect(x: 0, y: 0, width: bounds.width, height: depth), CGFloat(90))]
         for (strength, rect, angle) in edges where strength > 0 {
-            let color = NSColor.windowBackgroundColor
             NSGradient(starting: color.withAlphaComponent(strength), ending: color.withAlphaComponent(0))?.draw(in: rect, angle: angle)
         }
     }

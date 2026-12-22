@@ -27,6 +27,8 @@ final class DictationIndicator: NSPanel {
     private var lastFrame: TimeInterval = 0
     private var note = ""
     private var pressed = false
+    /// When the last of the small beads has arrived.
+    private var arrival: TimeInterval = 0
 
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
@@ -87,6 +89,54 @@ final class DictationIndicator: NSPanel {
         }
         run()
         draw()
+    }
+
+    /// Shows a check where the words went.
+    func land(at place: Place) {
+        sim = MarkSim(reduced: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        sim.land(at: V2(place.center.x, place.center.y), stem: V2(place.stem.dx, place.stem.dy), unit: place.unit)
+        home(to: place)
+        run()
+        draw()
+    }
+
+    /// Small beads fly from the hourglass to the places that want an answer.
+    func scatter(to places: [(center: NSPoint, isSmall: Bool)]) {
+        guard sim.phase == .finalizing, !sim.reduced, let stage = contentView?.layer else { return }
+        let start = CGPoint(x: sim.rest.x - frame.minX, y: sim.rest.y - frame.minY), now = CACurrentMediaTime()
+        for (index, place) in places.enumerated() {
+            let end = CGPoint(x: place.center.x - frame.minX, y: place.center.y - frame.minY), size: CGFloat = place.isSmall ? 7 : 10
+            let dot = CAGradientLayer()
+            dot.type = .radial
+            dot.colors = [0xFFE9AE, 0xFBB62C, 0xD98200].map { (hex: UInt32) in
+                let color = RGB(hex: hex)
+                return CGColor(srgbRed: color.r, green: color.g, blue: color.b, alpha: 1)
+            }
+            dot.locations = [0, 0.45, 1]
+            (dot.startPoint, dot.endPoint) = (CGPoint(x: 0.36, y: 0.72), CGPoint(x: 1.1, y: -0.02))
+            dot.frame = CGRect(x: 0, y: 0, width: size, height: size)
+            dot.cornerRadius = size / 2
+            dot.opacity = 0
+            stage.addSublayer(dot)
+
+            let path = CGMutablePath(), lift = 2 * min(60, 14 + 0.16 * hypot(end.x - start.x, end.y - start.y))
+            path.move(to: start)
+            path.addQuadCurve(to: end, control: CGPoint(x: (start.x + end.x) / 2, y: (start.y + end.y) / 2 + lift))
+            let flight = CAKeyframeAnimation(keyPath: "position"), light = CABasicAnimation(keyPath: "opacity")
+            flight.path = path
+            (light.fromValue, light.toValue) = (1, 1)
+            for animation in [flight, light] {
+                animation.beginTime = now + 0.018 * Double(index)
+                animation.duration = 0.23
+                animation.timingFunction = CAMediaTimingFunction(controlPoints: 0.3, 0.2, 0.4, 1)
+            }
+            CATransaction.begin()
+            CATransaction.setCompletionBlock { dot.removeFromSuperlayer() }
+            dot.add(flight, forKey: nil)
+            dot.add(light, forKey: nil)
+            CATransaction.commit()
+        }
+        arrival = now + 0.018 * Double(places.count) + 0.23
     }
 
     func follow(_ place: Place) {
@@ -155,7 +205,7 @@ final class DictationIndicator: NSPanel {
         sim.advance(by: max(0, now - lastFrame))
         lastFrame = now
         draw()
-        guard sim.phase == .hidden else { return }
+        guard sim.phase == .hidden, now >= arrival else { return }
         link?.invalidate()
         link = nil
         orderOut(nil)

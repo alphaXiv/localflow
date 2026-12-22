@@ -29,7 +29,14 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private lazy var bar = RecordingBar()
     private lazy var listener = ShortcutListener(toggle: settings.options.toggle, hold: settings.options.hold)
     private lazy var permissionGuide = PermissionGuide()
+    private let contents = Bundle.main.bundleURL.appending(path: "Contents")
+    /// Which models to download. Nil in a build with models of its own.
+    private let revision = Bundle.main.object(forInfoDictionaryKey: "LocalFlowModelRevision") as? String
     private var dictation: Dictation?
+    /// The last one that began, even if it is over.
+    private weak var newest: Dictation?
+    /// The box with the last finished dictation, kept so its words can be brought back.
+    private var box: EditBox?
     private var pendingDraft: Task<Void, Never>?
     private var recognizer: Recognizer?
     private var handsFree = false
@@ -44,9 +51,12 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
         bar.indicator.onFinish = { [weak self] in self?.finish() }
         bar.indicator.onCancel = { [weak self] in self?.cancel() }
         listener.onAction = { [weak self] action in self?.handle(action) }
+        listener.ownsReturn = { [weak self] in
+            self?.settings.state == .recording && self?.dictation?.box != nil && !EditBox.onScreen.contains(where: \.isKeyWindow)
+        }
+        listener.canReopen = { [weak self] in self?.canReopen == true }
         refreshPermissions()
-        if let revision = Bundle.main.object(forInfoDictionaryKey: "LocalFlowModelRevision") as? String,
-           UserDefaults.standard.string(forKey: "downloadConsent") != revision {
+        if let revision, (try? Models.isAccepted(revision, contents: contents)) != true {
             settings.state = .needsDownload
         } else {
             prepare()
@@ -63,6 +73,41 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
     package func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         showSettings()
         return true
+    }
+
+    package func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        Task {
+            // Return can start another one meanwhile.
+            var last: Task<Void, Never>?
+            while last != EditBox.pastes { last = EditBox.pastes; await last?.value }
+            sender.reply(toApplicationShouldTerminate: mayQuit())
+        }
+        return .terminateLater
+    }
+
+    private func mayQuit() -> Bool {
+        let unsent = EditBox.unsent
+        guard !unsent.isEmpty else { return true }
+        // System Settings opens LocalFlow again once it has quit, so a question would hold it up.
+        guard !permissionSetup else {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(unsent.joined(separator: "\n"), forType: .string)
+            return true
+        }
+
+        let front = NSWorkspace.shared.frontmostApplication, alert = NSAlert()
+        alert.messageText = "Quit without pasting?"
+        alert.informativeText = "Words that haven’t been pasted will be lost."
+        for title in ["Go Back", "Quit"] { alert.addButton(withTitle: title) }
+        // The box would cover it.
+        alert.window.level = .statusBar
+        NSApp.activate()
+        guard alert.runModal() == .alertFirstButtonReturn else { return true }
+        if let front {
+            NSApp.yieldActivation(to: front)
+            front.activate()
+        }
+        return false
     }
 
     package func applicationWillTerminate(_ notification: Notification) {
@@ -90,17 +135,13 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func prepare() {
-        if settings.state == .needsDownload {
-            UserDefaults.standard.set(Bundle.main.object(forInfoDictionaryKey: "LocalFlowModelRevision"),
-                                      forKey: "downloadConsent")
-        }
+        let checking = settings.state == .failed && revision != nil
         settings.issue = nil
         settings.progress = 0
         settings.state = .installing
-        let contents = Bundle.main.bundleURL.appending(path: "Contents")
         Task {
             do {
-                let models = try await Models.prepare(contents: contents) { self.settings.progress = $0 }
+                let models = try await Models.install(contents: contents, checking: checking) { self.settings.progress = $0 }
                 settings.state = .loading
                 let engine = Recognizer(contents: contents, models: models)
                 recognizer = engine
@@ -109,7 +150,9 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
             } catch {
                 await recognizer?.stop()
                 recognizer = nil
-                settings.issue = settings.state == .installing
+                settings.issue = revision == nil
+                    ? "Couldn’t load the speech models. If Retry fails, build LocalFlow again with LOCALFLOW_MODELS."
+                    : settings.state == .installing
                     ? "Couldn’t install the models. Check your connection and free disk space, then retry."
                     : "Couldn’t load the speech models. If Retry fails, reinstall LocalFlow."
                 settings.state = .failed
@@ -131,6 +174,9 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if settings.state == .recording || settings.state == .transcribing {
             menu.addItem(withTitle: "Cancel Dictation", action: #selector(cancel), keyEquivalent: "").target = self
         }
+        if canReopen {
+            menu.addItem(withTitle: "Reopen Last Dictation", action: #selector(reopen), keyEquivalent: "").target = self
+        }
         menu.addItem(.separator())
         menu.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",").target = self
         menu.addItem(withTitle: "Quit LocalFlow", action: #selector(quit), keyEquivalent: "q").target = self
@@ -138,7 +184,8 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func quit() {
         permissionSetup = false
-        NSApp.terminate(nil)
+        // Quitting waits for tasks, so it would never end if it began inside one.
+        NSApp.perform(#selector(NSApplication.terminate), with: nil, afterDelay: 0)
     }
 
     @objc func showSettings() {
@@ -178,6 +225,7 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         refreshPermissions()
                     }
                     settings.microphoneAllowed = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+                    settings.saved = FileManager.default.fileExists(atPath: SavedDictation.folder.path)
                     nextCheck = .now + .seconds(1)
                 }
 
@@ -253,14 +301,32 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 settings.issue = "Login settings couldn’t change. Check Login Items in System Settings."
             }
             settings.login = service.status == .enabled
+        case .openSaved:
+            NSWorkspace.shared.open(SavedDictation.folder)
+        case .deleteSaved:
+            EditBox.deletions += 1
+            do {
+                try FileManager.default.removeItem(at: SavedDictation.folder)
+                settings.saved = false
+            } catch {
+                settings.issue = "Couldn’t delete your saved dictations. Open the folder and move them to the Trash."
+            }
         case .options(let options):
             guard settings.options != options, options.toggle != options.hold else { return }
             settings.options = options
+            if options.secondInput == nil {
+                dictation?.second?.stop()
+                dictation?.second = nil
+            }
             let defaults = UserDefaults.standard
             defaults.set(options.toggle.rawValue, forKey: "toggle")
             defaults.set(options.hold.rawValue, forKey: "hold")
             defaults.set(options.microphoneUID, forKey: "microphone")
+            defaults.set(options.secondMicrophoneUID, forKey: "secondMicrophone")
             defaults.set(options.lowercase, forKey: "lowercase")
+            defaults.set(options.words, forKey: "words")
+            defaults.set(options.check, forKey: "checkBeforePasting")
+            defaults.set(options.save, forKey: "saveDictations")
             listener.toggle = options.toggle
             listener.hold = options.hold
             updateFnAction()
@@ -289,7 +355,11 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if action == .tap, settings.options.hold == .fn { FnKey.showEmoji() }
         case .endHold:
             if !handsFree { finish() }
-        case .cancel: cancel()
+        case .cancel:
+            // A box hears Esc itself while it has the keyboard.
+            if !EditBox.onScreen.contains(where: \.isKeyWindow) { cancel() }
+        case .paste: dictation?.box?.commit()
+        case .reopen: if canReopen { reopen() }
         case .waitForHold: break
         }
     }
@@ -299,14 +369,26 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if settings.state != .recording && settings.state != .transcribing && settings.state != .discarding { showSettings() }
             return
         }
-        let target = Destination.focused()
-        guard !IsSecureEventInputEnabled(), target?.secure != true else { return }
+        let checked = settings.options.check || !EditBox.onScreen.isEmpty
+        let target = checked ? nil : Destination.focused()
+        guard !IsSecureEventInputEnabled(), target?.secure != true else {
+            return bar.refuse("A password field is blocking dictation")
+        }
 
         let mic = Microphone { [weak self] mic, event in
             guard let self, let take = self.dictation, take.mic === mic, self.settings.state == .recording else { return }
             switch event {
+            case .started(let uid):
+                guard let other = self.settings.options.secondInput else { return }
+                guard other != uid else {
+                    self.settings.secondMicrophone = "Your second microphone was also the main one, so there’s one recording."
+                    return
+                }
+                take.second = Microphone(on: Microphone.secondQueue) { _, _ in }
+                take.second?.start(uid: other)
             case .level(let level, let count):
                 self.bar.meter(level)
+                take.box?.view.string.level = CGFloat(level)
                 self.preview(take, count: count, level: level)
             case .disconnected: self.finish()
             case .unavailable:
@@ -317,11 +399,27 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         self.handsFree = handsFree
-        let take = Dictation(mic: mic, target: target)
+        let take = Dictation(mic: mic, target: target, words: DictationWords(DictationWords.entries(in: settings.options.words)))
         dictation = take
+        newest = take
         settings.issue = nil
+        settings.secondMicrophone = nil
         settings.state = .recording
+        // A new dictation comes before anything the engine still does for the last one.
+        if pendingDraft != nil, let recognizer { Task { await recognizer.interruptDraft() } }
         mic.start(uid: settings.options.microphoneUID)
+        if checked {
+            let box = EditBox.inUse ?? makeBox()
+            take.box = box
+            // The box adds its own space before new words.
+            let before = (box.text.string as NSString).substring(to: box.text.selectedRange().location)
+            take.wordContext = .init(beforeCaret: before + " ")
+            let key = handsFree ? settings.options.toggle : settings.options.hold
+            box.finishKey = key == .dictation ? "F5" : key.label.lowercased()
+            box.isFirst = !UserDefaults.standard.bool(forKey: "pastedFromBox")
+            box.listen()
+            return bar.listen(handsFree: handsFree, in: box)
+        }
         bar.listen(handsFree: handsFree, at: take.draft == nil ? nil : target)
 
         // Focus can arrive after the microphone starts: at once in a newly activated editor, two seconds on in Chromium.
@@ -333,6 +431,7 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     guard let target = Destination.focused(in: pending.window), !target.secure else { continue }
 
                     take.target = target
+                    take.wordContext = target.wordsContext
                     take.draft = target.makeDraft()
                     if take.draft != nil { bar.followDraft(at: target) }
                     return
@@ -341,6 +440,89 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // Only Chromium's tree is sure to come, so the finished words wait for that search alone.
             if pending.building { take.search = search }
         }
+    }
+
+    private func makeBox() -> EditBox {
+        let box = EditBox(folder: { [weak self] in self?.settings.options.save == true ? SavedDictation.folder : nil })
+        box.score = { [weak self] samples, texts in await self?.whenIdle { try await $0.score(samples, against: texts) } }
+        box.onFinishRecording = { [weak self] in self?.finish() }
+        box.onCancelRecording = { [weak self] in self?.cancel() }
+        box.onBead = { [weak self, weak box] cue in
+            if let box { self?.bar.cue(cue, from: box) }
+        }
+        box.onLanded = { [weak self] in
+            UserDefaults.standard.set(true, forKey: "pastedFromBox")
+            Task {
+                // The app is still taking the words in. Asked about its caret now, it could only answer late.
+                try? await Task.sleep(for: .milliseconds(150))
+                guard let self, self.settings.state == .ready, let target = Destination.focused(), !target.secure else { return }
+                self.bar.land(at: target)
+            }
+        }
+        box.editWords = { [weak self] change in
+            guard let self else { return "" }
+            var options = settings.options
+            let before = options.words
+            options.words = change(before)
+            apply(.options(options))
+            return before
+        }
+        box.onSettings = { [weak self] in self?.showSettings() }
+        return box
+    }
+
+    private var canReopen: Bool { box.map { !$0.isOpen && !$0.text.string.isEmpty } ?? false }
+
+    @objc private func reopen() { box?.reopen() }
+
+    /// Asks the engine once nobody is dictating. Nil if it couldn't answer.
+    private func whenIdle<Answer: Sendable>(_ ask: @escaping @Sendable (Recognizer) async throws -> Answer) async -> Answer? {
+        while settings.state != .ready || pendingDraft != nil { try? await Task.sleep(for: .milliseconds(100)) }
+        guard let engine = recognizer else { return nil }
+
+        let asking = Task { () -> Answer? in
+            do { return try await ask(engine) } catch {
+                // An engine that stopped can't take the next dictation either.
+                if settings.state == .ready { prepare() }
+                await engine.stop()
+                return nil
+            }
+        }
+        pendingDraft = Task {
+            _ = await asking.value
+            pendingDraft = nil
+        }
+        return await asking.value
+    }
+
+    /// Lets the other listeners write each phrase too, to point at the words worth checking. Nothing waits for this.
+    /// Returns whether they heard everything.
+    private func reconsider(_ take: Dictation, _ samples: [Float], in box: EditBox, as index: Int) async -> Bool {
+        var start = 0
+        for (phrase, spoken) in take.phrases.enumerated() where start < samples.count {
+            let sound = Array(samples[start...].prefix(spoken.samples))
+            start += spoken.samples
+            guard !spoken.text.isEmpty else { continue }
+            guard var opinion = await secondOpinion(on: spoken, in: sound, for: box) else { return false }
+
+            for doubt in opinion.doubts.indices {
+                let opens = phrase == 0 && opinion.doubts[doubt].start == 0
+                for reading in opinion.doubts[doubt].readings.indices {
+                    let words = opinion.doubts[doubt].readings[reading].text
+                    opinion.doubts[doubt].readings[reading].text = styled(words, for: take, opening: opens)
+                }
+            }
+            await box.consider(opinion, on: phrase, of: index)
+        }
+        return true
+    }
+
+    private func secondOpinion(on phrase: Recognizer.Phrase, in sound: [Float], for box: EditBox) async -> Recognizer.SecondOpinion? {
+        while box.wantsOpinions, let answer = await whenIdle({ try await $0.secondOpinion(on: phrase, in: sound) }) {
+            // A new dictation can come first. Then this one waits its turn again.
+            if let answer { return answer }
+        }
+        return nil
     }
 
     private func preview(_ take: Dictation, count: Int, level: CGFloat) {
@@ -358,28 +540,39 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let result = try? await engine.transcribe(audio, pass: first ? .first : .continuation) { words in
                 await self.show(words, for: take, partial: true)
             }
-            if let result { await show(result.text, for: take, consumed: result.consumed) }
+            if let result {
+                take.phrases += result.phrases
+                await show(result.text, for: take, consumed: result.consumed)
+            }
         }
+    }
+
+    /// The engine's words as they are typed or shown.
+    private func styled(_ words: String, for take: Dictation, opening: Bool = true, final: Bool = true) -> String {
+        take.words.format(words, after: opening ? take.wordContext : .init(), lowercase: settings.options.lowercase, final: final)
     }
 
     private func show(_ words: String, for take: Dictation, consumed: Int = 0, partial: Bool = false) async {
         guard dictation === take,
               let next = take.rolling.append(words, consumed: consumed, partial: partial) else { return }
-        let text = settings.options.lowercase ? next.lowercased() : next
+        let text = styled(next, for: take, final: false)
         let inserted = await take.draft?.update(text)
         guard dictation === take else { return }
-        bar.draft(text, typed: inserted == true)
+        take.box?.write(text)
+        bar.draft(text, typed: inserted == true || take.box != nil)
     }
 
     @objc private func cancel() {
         if let recognizer { Task { await recognizer.interruptDraft(discard: true) } }
         if settings.state == .recording {
             dictation?.mic.stop()
+            dictation?.second?.stop()
             settings.state = .ready
         } else if settings.state == .transcribing {
             settings.state = .discarding
         }
         bar.cancel()
+        dictation?.box?.abandon()
         discardDraft(dictation?.draft)
         dictation = nil
     }
@@ -395,8 +588,17 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard settings.state == .recording, let take = dictation, let engine = recognizer else { return }
         settings.state = .transcribing
         bar.processing()
-        take.mic.stop { [self] samples in
+        take.box?.takeKeyboard()
+        take.secondAudio = take.second.map { second in
             Task {
+                // A wireless microphone hears the last word late.
+                try? await Task.sleep(for: .milliseconds(500))
+                return await withCheckedContinuation { result in second.stop { result.resume(returning: $0) } }
+            }
+        }
+        take.mic.stop { [self] audio in
+            Task {
+                let samples = audio.samples
                 // The decoder has a single reply stream. Drain a pending draft even on cancellation.
                 if let pendingDraft {
                     await engine.interruptDraft()
@@ -409,37 +611,79 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard settings.state == .transcribing else { return }
                 guard !samples.isEmpty else {
                     bar.hide()
+                    take.box?.abandon()
                     settings.issue = "No audio arrived. Check your microphone and try again."
                     showSettings()
                     return
                 }
 
                 do {
-                    let text = try await take.rolling.finish(samples, using: engine) { words in
+                    let (words, phrases) = try await take.rolling.finish(samples, using: engine) { words in
                         await self.show(words, for: take, partial: true)
                     }
                     guard settings.state == .transcribing else { return }
-                    await deliver(settings.options.lowercase ? text.lowercased() : text, for: take)
+                    take.phrases += phrases
+                    if take.box == nil {
+                        await deliver(words, for: take)
+                    } else if words.isEmpty {
+                        take.box?.abandon()
+                        bar.notice("No speech detected")
+                    } else {
+                        settle(styled(words, for: take), audio: audio, for: take)
+                        bar.follow()
+                    }
                 } catch {
                     await engine.stop()
                     recognizer = nil
                     settings.state = .failed
                     bar.hide()
                     settings.issue = "Transcription stopped. Reload the models and try again."
-                    showSettings()
+                    if dictation === take, take.box != nil, !take.rolling.visible.isEmpty {
+                        settle(styled(take.rolling.visible, for: take), audio: audio, for: take,
+                               problem: "Transcription stopped early. Check for missing words before you paste.")
+                    } else {
+                        take.box?.abandon()
+                        showSettings()
+                    }
                 }
             }
         }
     }
 
-    private func deliver(_ text: String, for take: Dictation) async {
-        guard !text.isEmpty else {
+    private func settle(_ text: String, audio: Microphone.Audio, for take: Dictation, problem: String? = nil) {
+        guard let box = take.box else { return }
+        let second = take.secondAudio.map { recording in
+            Task {
+                let second = await recording.value
+                guard newest === take else { return second }
+                settings.secondMicrophone = switch second.problem(beside: audio) {
+                case nil: "Both microphones recorded your last dictation."
+                case .nothingArrived: "Nothing arrived from your second microphone in your last dictation, so check that it’s connected."
+                case .silent: "Your second microphone was silent in your last dictation, so check that it isn’t muted."
+                case .noSharedClock: "Your second microphone worked, but its recording couldn’t be matched to your last dictation and wasn’t kept."
+                }
+                return second
+            }
+        }
+        self.box = box
+        guard let index = box.settle(text, phrases: take.phrases, audio: audio, began: take.began,
+                                     second: second, problem: problem) else { return }
+        Task {
+            // An engine that stopped has nobody left to listen.
+            let heard = problem == nil ? await reconsider(take, audio.samples, in: box, as: index) : false
+            box.finishChecking(heard: heard)
+        }
+    }
+
+    private func deliver(_ words: String, for take: Dictation) async {
+        guard !words.isEmpty else {
             bar.notice("No speech detected")
             discardDraft(take.draft)
             return
         }
         await take.search?.value
         guard dictation === take else { return }
+        let text = styled(words, for: take)
         guard let target = take.target else {
             let reason = AXIsProcessTrusted()
                 ? "LocalFlow couldn’t access a text field. Copy your text to paste it yourself."
@@ -471,16 +715,25 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
 @MainActor
 private final class Dictation {
     let mic: Microphone
+    var second: Microphone?
+    var secondAudio: Task<Microphone.Audio, Never>?
     var target: Destination?
     var draft: LiveDraft?
     var search: Task<Void, Never>?
+    var box: EditBox?
+    let began = Date.now
+    var phrases: [Recognizer.Phrase] = []
+    let words: DictationWords
+    var wordContext: DictationWords.Context
     var rolling = RollingPreview()
     var lastUpdate = 0
     var lastVoice = -12_000
 
-    init(mic: Microphone, target: Destination?) {
+    init(mic: Microphone, target: Destination?, words: DictationWords) {
         self.mic = mic
         self.target = target
+        self.words = words
+        wordContext = target?.wordsContext ?? .init()
         draft = target?.makeDraft()
     }
 }

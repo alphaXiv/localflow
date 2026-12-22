@@ -47,7 +47,7 @@ def main():
     clips = words = silent = 0
     scores = {key: {"word_errors": 0, "silence_with_text": 0} for key in ("qwen", "final")}
     for _, audio, text in load_manifest(args.manifest):
-        first, final = recognize.recognize(audio, *models)
+        first, final, _ = recognize.recognize(audio, *models)
         clips += 1
         reference = words_in(text)
         words += len(reference)

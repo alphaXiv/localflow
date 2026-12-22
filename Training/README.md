@@ -24,6 +24,33 @@ The overlay keeps `~/LocalFlowData/manifest.jsonl` and `audio/` outside the repo
 
 Use mono 16 kHz PCM16 WAV files of up to 30 seconds. Paths are relative to the manifest. For a no-speech control, import a recording of background sound with `"text":""` after verifying that nobody spoke. The overlay requires text. Include controls in the held-out sessions if you want to measure false transcriptions.
 
+### Use dictations you checked
+
+With **Check before pasting** and **Save for training** on, the app keeps what you dictate in `~/LocalFlowData/dictations`. When you have at least three days of it, list the clips worth training on.
+
+```sh
+python3 Training/collect.py
+```
+
+This writes `manifest.jsonl` in that folder, with one session per day. Use the folder in place of `~/LocalFlowData` below. The command leaves the capture overlay’s recordings alone.
+
+Each line of `dictations.jsonl` is one recording. If an `id` appears again, the later line replaces the earlier one. `wrote` is LocalFlow’s text, `after` is yours, and `phrases` holds the candidates with their scores. `at` is when the recording started, in your local time, and `build` is the LocalFlow build that wrote the row. A second microphone adds its own entry to `recordings`. If it was on but gave nothing to keep, `missingRecording` has its `microphone` and `why`: `silent`, `nothing arrived` or `no shared clock`. `microphone` can be empty if it wasn’t found or couldn’t start. A row with neither had no second microphone of its own, or that one was still finishing, or LocalFlow quit before it was done. LocalFlow scores both versions of each edit against the recording and gives it a `kind`:
+
+- `spelling` changes only capitals, punctuation or spacing.
+- `fix` fits the recording better than the old words.
+- `reworded` looks like a change of mind.
+- `unsure` is spelled like the old words but doesn’t fit the recording better, or wasn’t scored.
+
+After each dictation the listening models also write every phrase by themselves, kept under `heard`. `doubts` holds the places where that or a close candidate differs. `shown` is what LocalFlow wrote there, `readings` lists the other wordings with `who` heard each and the score `gap`, `asked` is the two choices in the order you saw them, and `pasted` is what you sent. `pastedAt` is where that starts in `after`, counted in Unicode code points, and is absent if nothing was pasted there or its words were changed in the middle. The `outcome` says how it got there:
+
+- `arrow` or `click` means you chose it.
+- `typed` means you wrote over it.
+- `not checked` means you pasted without an answer, so it says nothing about the words.
+
+A row without `doubts` was pasted before any could be shown. `later` marks a row that you pasted with Option-Return. `said` is empty for now. It is meant for every word as spoken, with repeats and “um”s.
+
+Words you left alone may still be wrong, so every row starts as `"review":"unchecked"`. The command takes a row if it has a `fix` and no `reworded` or `unsure` edits, unless you marked it `later` or left a doubt `not checked`. To add another row, listen to it, set `after` to exactly what was said and `review` to `checked`. Rows with only a `fix` can still hold mistakes you missed. The [optional label review](models/README.md#optional-correction-for-rough-dictation) can find some of them.
+
 ## 2. Freeze the split
 
 ```sh
@@ -96,7 +123,7 @@ Compare the scores within each group. The [earlier public comparison](experiment
 
 ## Use your models in the app
 
-Try the exported pair on one WAV before you build. Generate a checksum manifest only for files you trust. The build copies the ten files in the [engine layout](../Engine/models.sha256) and compares their hashes with your manifest.
+Try the exported pair on one WAV before you build. Generate a checksum manifest only for files you trust. The build copies `qwen/` and `whisper/` to a folder of their own in `~/Library/Application Support/LocalFlow/Models` and compares the files with your manifest. The [engine layout](../Engine/models.sha256) lists the ten files the app needs.
 
 ```sh
 uv run --locked Engine/recognize.py models --file sample.wav
@@ -105,4 +132,4 @@ LOCALFLOW_MODELS="$PWD/models" Scripts/build.sh
 open build/LocalFlow.app
 ```
 
-Keep this build private. It contains your adapted weights.
+Keep that folder private. It contains your adapted weights. The app itself doesn’t, so it works only on a Mac that has the folder.

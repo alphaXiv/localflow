@@ -17,7 +17,14 @@ struct SettingsState: Codable, Equatable {
         var toggle = Trigger(rawValue: UserDefaults.standard.integer(forKey: "toggle")) ?? .dictation
         var hold = Trigger(rawValue: UserDefaults.standard.integer(forKey: "hold")) ?? .fn
         var microphoneUID = UserDefaults.standard.string(forKey: "microphone") ?? ""
+        var secondMicrophoneUID = UserDefaults.standard.string(forKey: "secondMicrophone") ?? ""
         var lowercase = UserDefaults.standard.bool(forKey: "lowercase")
+        var words = UserDefaults.standard.string(forKey: "words") ?? ""
+        var check = UserDefaults.standard.bool(forKey: "checkBeforePasting")
+        var save = UserDefaults.standard.bool(forKey: "saveDictations")
+
+        /// Only a recording that will be saved is worth making.
+        var secondInput: String? { check && save && !secondMicrophoneUID.isEmpty ? secondMicrophoneUID : nil }
     }
 
     var options = Options()
@@ -28,10 +35,14 @@ struct SettingsState: Codable, Equatable {
     var shortcutsAllowed = false
     var pasteAllowed = false
     var login = false
+    /// How the second microphone did in the last dictation.
+    var secondMicrophone: String?
+    /// Whether the folder of saved dictations exists.
+    var saved = false
 }
 
 enum SettingsAction: Codable {
-    case microphone, shortcuts, paste, prepare, reveal, login(Bool), options(SettingsState.Options)
+    case microphone, shortcuts, paste, prepare, reveal, openSaved, deleteSaved, login(Bool), options(SettingsState.Options)
 }
 
 enum SettingsUpdate: Codable {
@@ -98,7 +109,12 @@ package final class SettingsWindow: NSObject, NSApplicationDelegate, ObservableO
             if flow != state { flow = state }
             let firstPresentation = panel == nil
             if firstPresentation {
-                let view = Preferences(host: self)
+                let titleBar: CGFloat = 32
+                let room = NSScreen.screens.map(\.visibleFrame.height).min().map { $0 - titleBar }
+                let view = ScrollView { Preferences(host: self) }
+                    .scrollBounceBehavior(.basedOnSize)
+                    .frame(maxHeight: room)
+                    .fixedSize()
                 let window = NSWindow(contentViewController: NSHostingController(rootView: view))
                 window.styleMask = [.titled, .closable, .miniaturizable]
                 window.title = "LocalFlow"
