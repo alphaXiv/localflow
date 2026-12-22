@@ -112,13 +112,12 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: cache.path), [revision])
         XCTAssertTrue(try Models.isAccepted(revision, contents: contents, cache: cache))
 
-        var progress: [Double] = []
+        var progress: [Int] = []
         let root = try await Models.install(contents: contents, cache: cache) { request in
             XCTAssertTrue(request.value(forHTTPHeaderField: "Range")?.hasPrefix("bytes=2-") == true)
             return try response(request, "c", range: "bytes 2-2/3")
         } progress: { progress.append($0) }
-        XCTAssertEqual(progress.first, 0)
-        XCTAssertEqual(progress.last, 1)
+        XCTAssertEqual(progress, [0, 2, 3], "It goes on from the bytes that were here")
         XCTAssertEqual(try Data(contentsOf: root.appending(path: "qwen/model.safetensors")), Data("abc".utf8))
 
         let offline = try await Models.install(contents: contents, cache: cache) { _ in
@@ -148,10 +147,12 @@ final class ModelsTests: XCTestCase {
         let damaged = root.appending(path: "whisper/model.safetensors")
         try Data("bad".utf8).write(to: damaged)
 
+        var progress: [Int] = []
         let repaired = try await Models.install(contents: contents, cache: cache, checking: true) { request in
             XCTAssertTrue(request.url?.path.hasSuffix("whisper/model.safetensors") == true)
-            return try response(request, "abc")
-        } progress: { _ in }
+            return try response(request, "abc", range: "bytes 0-2/3")
+        } progress: { progress.append($0) }
+        XCTAssertEqual(progress, [0, 3, 3, 6])
         XCTAssertEqual(repaired, root)
         XCTAssertEqual(try Data(contentsOf: damaged), Data("abc".utf8))
     }

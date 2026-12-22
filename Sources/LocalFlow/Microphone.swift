@@ -5,6 +5,8 @@ final class Microphone: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, 
     static let mainQueue = DispatchQueue(label: "org.alphaxiv.localflow.microphone", qos: .userInitiated)
     /// A phone can take seconds to connect, and the main microphone must not wait for it.
     static let secondQueue = DispatchQueue(label: "org.alphaxiv.localflow.second-microphone", qos: .userInitiated)
+    /// This Mac's own microphone, or nil if it has none.
+    static var builtIn: String? { AVCaptureDevice(uniqueID: "BuiltInMicrophoneDevice")?.uniqueID }
 
     struct Audio: Sendable {
         var name = ""
@@ -51,7 +53,7 @@ final class Microphone: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, 
     var session: AVCaptureSession?
     private var audio = Audio()
 
-    enum Event { case started(String, isWireless: Bool), level(CGFloat, Int), unavailable, disconnected }
+    enum Event { case starting(String, isWireless: Bool), level(CGFloat, Int), unavailable, disconnected }
     private let report: @MainActor @Sendable (Microphone, Event) -> Void
 
     init(on queue: DispatchQueue = Microphone.mainQueue, report: @escaping @MainActor @Sendable (Microphone, Event) -> Void) {
@@ -89,11 +91,12 @@ final class Microphone: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, 
             let center = NotificationCenter.default
             center.addObserver(self, selector: #selector(disconnected), name: AVCaptureDevice.wasDisconnectedNotification, object: device)
             center.addObserver(self, selector: #selector(disconnected), name: AVCaptureSession.runtimeErrorNotification, object: capture)
-            capture.startRunning()
-            audio.mode = AVCaptureDevice.activeMicrophoneMode.rawValue
             let wireless = [kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE, kAudioDeviceTransportTypeContinuityCaptureWireless]
             let isWireless = wireless.contains(UInt32(bitPattern: device.transportType))
-            Task { @MainActor in report(self, .started(device.uniqueID, isWireless: isWireless)) }
+            // A wireless one takes a while to come on, and a second microphone needn't wait for that.
+            Task { @MainActor [uid = device.uniqueID] in report(self, .starting(uid, isWireless: isWireless)) }
+            capture.startRunning()
+            audio.mode = AVCaptureDevice.activeMicrophoneMode.rawValue
         }
         self.starting = starting
         queue.async(execute: starting)

@@ -2,6 +2,8 @@ import CryptoKit
 import Foundation
 
 enum Models {
+    /// All the files in `models.sha256` together, in bytes.
+    static let size = 4_081_755_321
     static let cache = URL.applicationSupportDirectory.appending(path: "LocalFlow/Models")
     static let session = URLSession(configuration: .ephemeral, delegate: HTTPSOnly(), delegateQueue: nil)
 
@@ -16,11 +18,12 @@ enum Models {
         return folders.contains { FileManager.default.fileExists(atPath: $0.path) }
     }
 
-    /// With `checking`, files that were ready are checked again, and only damaged ones are downloaded.
+    /// With `checking`, files that were ready are checked again, and only damaged ones are downloaded. The progress is how
+    /// many bytes are here.
     static func install(
         contents: URL, cache: URL = cache, checking: Bool = false,
         download: @Sendable (URLRequest) async throws -> (URL, URLResponse) = { try await session.download(for: $0) },
-        progress: @MainActor @Sendable (Double) -> Void
+        progress: @MainActor @Sendable (Int) -> Void
     ) async throws -> URL {
         let manager = FileManager.default
         let folder = try folder(contents: contents, cache: cache)
@@ -54,7 +57,10 @@ enum Models {
         }
         for (index, (digest, path)) in files.enumerated() {
             try Task.checkCancellation()
-            await progress(Double(index) / Double(files.count))
+            let ready = try files[..<index].reduce(0) { sum, file in
+                try sum + (root.appending(path: file.1).resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
+            }
+            await progress(ready)
 
             let file = root.appending(path: path)
             if manager.fileExists(atPath: file.path) {
@@ -64,8 +70,8 @@ enum Models {
 
             try manager.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
             let partial = file.appendingPathExtension("partial")
-            try await fetch(source.appending(path: path), into: partial, download: download) { fraction in
-                await progress((Double(index) + fraction) / Double(files.count))
+            try await fetch(source.appending(path: path), into: partial, download: download) { received in
+                await progress(ready + received)
             }
             guard try checksum(partial) == digest else {
                 try manager.removeItem(at: partial)
@@ -75,7 +81,6 @@ enum Models {
         }
 
         try manager.moveItem(at: root, to: folder)
-        await progress(1)
         return folder
     }
 
@@ -93,7 +98,7 @@ enum Models {
     private static func fetch(
         _ url: URL, into partial: URL,
         download: @Sendable (URLRequest) async throws -> (URL, URLResponse),
-        progress: (Double) async -> Void
+        progress: (Int) async -> Void
     ) async throws {
         let manager = FileManager.default
         if !manager.fileExists(atPath: partial.path) {
@@ -102,6 +107,7 @@ enum Models {
         let output = try FileHandle(forWritingTo: partial)
         defer { try? output.close() }
         var offset = try output.seekToEnd()
+        await progress(Int(offset))
 
         // Commit complete ranges to disk so a retry survives quitting the app.
         while true {
@@ -134,8 +140,8 @@ enum Models {
             guard data.count == end - offset + 1 else { throw URLError(.networkConnectionLost) }
             try output.write(contentsOf: data)
             offset = end + 1
+            await progress(Int(offset))
             if offset == total { return }
-            await progress(Double(offset) / Double(total))
         }
     }
 

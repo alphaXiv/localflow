@@ -10,7 +10,7 @@ struct SavedDictation: Codable, Sendable {
 
     struct Recording: Codable {
         let audio, microphone: String
-        /// How long after the first recording this one starts.
+        /// How long after the first recording this one starts. Negative if it came on first.
         var startOffsetSeconds: Double?
         /// How long the Mac's clock says it lasted.
         let hostDurationSeconds: Double?

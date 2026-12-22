@@ -17,19 +17,24 @@ struct SettingsState: Codable, Equatable {
         var toggle = Trigger(rawValue: UserDefaults.standard.integer(forKey: "toggle")) ?? .dictation
         var hold = Trigger(rawValue: UserDefaults.standard.integer(forKey: "hold")) ?? .fn
         var microphoneUID = UserDefaults.standard.string(forKey: "microphone") ?? ""
-        var secondMicrophoneUID = UserDefaults.standard.string(forKey: "secondMicrophone") ?? ""
+        /// Nil until someone chooses, which means this Mac's own microphone. Empty means none.
+        var secondMicrophoneUID = UserDefaults.standard.string(forKey: "secondMicrophone")
         var lowercase = UserDefaults.standard.bool(forKey: "lowercase")
-        var words = UserDefaults.standard.string(forKey: "words") ?? ""
-        var check = UserDefaults.standard.bool(forKey: "checkBeforePasting")
-        var save = UserDefaults.standard.bool(forKey: "saveDictations")
+        var words = UserDefaults.standard.string(forKey: "words") ?? "LocalFlow"
+        /// Opens each dictation in a box, and keeps what is pasted from it.
+        var buildsDataset = UserDefaults.standard.bool(forKey: "saveDictations")
 
-        /// Only a recording that will be saved is worth making.
-        var secondInput: String? { check && save && !secondMicrophoneUID.isEmpty ? secondMicrophoneUID : nil }
+        /// The microphone to record beside `main`, or nil if there is nothing to record.
+        func secondInput(beside main: String?, builtIn: String? = Microphone.builtIn) -> String? {
+            guard buildsDataset, let uid = secondMicrophoneUID ?? builtIn, !uid.isEmpty, uid != main else { return nil }
+            return uid
+        }
     }
 
     var options = Options()
     var state = State.loading
-    var progress = 0.0
+    /// How many bytes of the models are here.
+    var downloaded = 0
     var issue: String?
     var microphoneAllowed = false
     var shortcutsAllowed = false
@@ -127,6 +132,8 @@ package final class SettingsWindow: NSObject, NSApplicationDelegate, ObservableO
             if case .present = update {
                 NSApp.activate()
                 panel?.makeKeyAndOrderFront(nil)
+                // macOS doesn't let a helper activate itself over the Finder that LocalFlow was opened from.
+                panel?.orderFrontRegardless()
             } else if firstPresentation {
                 panel?.orderFront(nil)
             }

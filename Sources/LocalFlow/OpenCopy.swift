@@ -22,19 +22,23 @@ struct OpenCopy {
         }
     }
 
-    /// Returns once this copy is the only one, or says why it can't be. The others quit first, because a copy hands Fn
-    /// back to macOS on its way out.
-    func makeRoom(among others: [OpenCopy], patience: Duration = .seconds(30)) async -> Refusal? {
+    /// Returns whether this copy is the only one left, after it has explained why it can't be. The others quit first,
+    /// because a copy hands Fn back to macOS on its way out.
+    func makeRoom(among others: [OpenCopy], patience: Duration = .seconds(30), explain: (Refusal) -> Void) async -> Bool {
         let stays = others.allSatisfy { self.stays(over: $0) }
         if stays { others.forEach { $0.quit() } }
 
         // One that loses waits a moment too, because the other may already be quitting, as in a restart by System Settings.
         let deadline = ContinuousClock.now + (stays ? patience : .seconds(1))
         while !others.allSatisfy({ $0.hasQuit() }) {
-            guard .now < deadline else { return stays ? .stillOpen : .alreadyOpen }
+            guard .now < deadline else {
+                explain(stays ? .stillOpen : .alreadyOpen)
+                // The others can quit while that is being read.
+                return others.allSatisfy { $0.hasQuit() }
+            }
             try? await Task.sleep(for: .milliseconds(50))
         }
-        return nil
+        return true
     }
 }
 

@@ -88,13 +88,14 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func mayQuit() -> Bool {
         let unsent = EditBox.unsent
-        guard !unsent.isEmpty else { return true }
         // System Settings opens LocalFlow again once it has quit, so a question would hold it up.
-        guard !permissionSetup else {
+        if permissionSetup {
+            guard !unsent.isEmpty else { return true }
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(unsent.joined(separator: "\n"), forType: .string)
             return true
         }
+        guard !unsent.isEmpty || settings.state == .recording || settings.state == .transcribing else { return true }
 
         let front = NSWorkspace.shared.frontmostApplication, alert = NSAlert()
         alert.messageText = "Quit without pasting?"
@@ -138,11 +139,11 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func prepare() {
         let checking = settings.state == .failed && revision != nil
         settings.issue = nil
-        settings.progress = 0
+        settings.downloaded = 0
         settings.state = .installing
         Task {
             do {
-                let models = try await Models.install(contents: contents, checking: checking) { self.settings.progress = $0 }
+                let models = try await Models.install(contents: contents, checking: checking) { self.settings.downloaded = $0 }
                 settings.state = .loading
                 let engine = Recognizer(contents: contents, models: models)
                 recognizer = engine
@@ -315,9 +316,10 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .options(let options):
             guard settings.options != options, options.toggle != options.hold else { return }
             settings.options = options
-            if options.secondInput == nil {
+            if options.secondInput(beside: nil) == nil {
                 dictation?.second?.stop()
                 dictation?.second = nil
+                settings.secondMicrophone = nil
             }
             let defaults = UserDefaults.standard
             defaults.set(options.toggle.rawValue, forKey: "toggle")
@@ -326,8 +328,7 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
             defaults.set(options.secondMicrophoneUID, forKey: "secondMicrophone")
             defaults.set(options.lowercase, forKey: "lowercase")
             defaults.set(options.words, forKey: "words")
-            defaults.set(options.check, forKey: "checkBeforePasting")
-            defaults.set(options.save, forKey: "saveDictations")
+            defaults.set(options.buildsDataset, forKey: "saveDictations")
             listener.toggle = options.toggle
             listener.hold = options.hold
             updateFnAction()
@@ -375,7 +376,7 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if settings.state != .recording && settings.state != .transcribing && settings.state != .discarding { showSettings() }
             return
         }
-        let checked = settings.options.check || !EditBox.onScreen.isEmpty
+        let checked = settings.options.buildsDataset || !EditBox.onScreen.isEmpty
         let target = checked ? nil : Destination.focused()
         guard !IsSecureEventInputEnabled(), target?.secure != true else {
             return bar.refuse("A password field is blocking dictation")
@@ -384,13 +385,9 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let mic = Microphone { [weak self] mic, event in
             guard let self, let take = self.dictation, take.mic === mic, self.settings.state == .recording else { return }
             switch event {
-            case .started(let uid, let isWireless):
+            case .starting(let uid, let isWireless):
                 take.isWireless = isWireless
-                guard let other = self.settings.options.secondInput else { return }
-                guard other != uid else {
-                    self.settings.secondMicrophone = "Your second microphone was also the main one, so there’s one recording."
-                    return
-                }
+                guard let other = self.settings.options.secondInput(beside: uid) else { return }
                 take.second = Microphone(on: Microphone.secondQueue) { _, _ in }
                 take.second?.start(uid: other)
             case .level(let level, let count):
@@ -450,7 +447,7 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func makeBox() -> EditBox {
-        let box = EditBox(folder: { [weak self] in self?.settings.options.save == true ? SavedDictation.folder : nil })
+        let box = EditBox(folder: { [weak self] in self?.settings.options.buildsDataset == true ? SavedDictation.folder : nil })
         box.score = { [weak self] samples, texts in await self?.whenIdle { try await $0.score(samples, against: texts) } }
         box.onFinishRecording = { [weak self] in self?.finish() }
         box.onCancelRecording = { [weak self] in self?.cancel() }
@@ -725,11 +722,7 @@ private final class Launch: NSObject, NSApplicationDelegate {
         let copies = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
         let others = copies.filter { $0 != .current }.map { OpenCopy($0) }
         Task {
-            if let refusal = await OpenCopy(.current).makeRoom(among: others) {
-                explain(refusal)
-                NSApp.terminate(nil)
-                return
-            }
+            guard await OpenCopy(.current).makeRoom(among: others, explain: explain) else { return NSApp.terminate(nil) }
 
             let flow = LocalFlow()
             self.flow = flow

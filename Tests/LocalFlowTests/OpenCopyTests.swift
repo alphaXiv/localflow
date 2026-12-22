@@ -20,55 +20,65 @@ final class OpenCopyTests: XCTestCase {
         }, hasQuit: { hasQuit })
     }
 
+    private func isAlone(_ copy: OpenCopy, among others: [OpenCopy], patience: Duration = .seconds(5)) async -> Bool {
+        await copy.makeRoom(among: others, patience: patience) { self.steps.append("says \($0)") }
+    }
+
     func testAHigherBuildTakesOverOnceTheOthersAreGone() async {
-        let refusal = await copy("new", build: "100", opened: 9).makeRoom(among: [
+        let isAlone = await isAlone(copy("new", build: "100", opened: 9), among: [
             copy("old", build: "30", inApplications: true), copy("older", build: "9")
         ])
-        XCTAssertNil(refusal)
+        XCTAssertTrue(isAlone)
         XCTAssertEqual(steps.sorted(), ["old asked", "old gone", "older asked", "older gone"])
     }
 
     func testALowerBuildLeavesTheOthersAlone() async {
-        let refusal = await copy("old", build: "9", inApplications: true, opened: 9).makeRoom(among: [
+        let isAlone = await isAlone(copy("old", build: "9", inApplications: true, opened: 9), among: [
             copy("new", build: "30"), copy("older", build: "8")
         ])
-        XCTAssertEqual(refusal, .alreadyOpen)
-        XCTAssertEqual(steps, [])
+        XCTAssertFalse(isAlone)
+        XCTAssertEqual(steps, ["says alreadyOpen"])
     }
 
     func testOfEqualBuildsTheOneInApplicationsStays() async {
         let installed = copy("installed", inApplications: true, opened: 9), image = copy("disk image", opened: 1)
-        let imageRefusal = await image.makeRoom(among: [installed])
-        XCTAssertEqual(imageRefusal, .alreadyOpen)
-        let installedRefusal = await installed.makeRoom(among: [image])
-        XCTAssertNil(installedRefusal)
-        XCTAssertEqual(steps, ["disk image asked", "disk image gone"])
+        let isImageAlone = await isAlone(image, among: [installed])
+        XCTAssertFalse(isImageAlone)
+        let isInstalledAlone = await isAlone(installed, among: [image])
+        XCTAssertTrue(isInstalledAlone)
+        XCTAssertEqual(steps, ["says alreadyOpen", "disk image asked", "disk image gone"])
     }
 
     func testOtherwiseTheFirstOneStaysEvenIfBothOpenAtOnce() async {
         for (first, second) in [(copy("first", opened: 1, pid: 8), copy("second", opened: 2, pid: 7)),
                                 (copy("first", pid: 7), copy("second", pid: 8))] {
             steps = []
-            async let one = first.makeRoom(among: [second])
-            async let two = second.makeRoom(among: [first])
-            let refusals = await (one, two)
-            XCTAssertNil(refusals.0)
-            XCTAssertEqual(refusals.1, .alreadyOpen)
-            XCTAssertEqual(steps, ["second asked", "second gone"])
+            let other = Task { await isAlone(second, among: [first]) }
+            let isFirstAlone = await isAlone(first, among: [second]), isSecondAlone = await other.value
+            XCTAssertTrue(isFirstAlone)
+            XCTAssertFalse(isSecondAlone)
+            XCTAssertEqual(steps, ["second asked", "second gone", "says alreadyOpen"])
         }
     }
 
     func testOneThatStaysOpenIsAskedOnceAndThenLeftAlone() async {
-        let refusal = await copy("new", build: "31").makeRoom(among: [copy("old", refuses: true)], patience: .milliseconds(200))
-        XCTAssertEqual(refusal, .stillOpen)
-        XCTAssertEqual(steps, ["old asked"])
+        let isAlone = await isAlone(copy("new", build: "31"), among: [copy("old", refuses: true)], patience: .milliseconds(200))
+        XCTAssertFalse(isAlone)
+        XCTAssertEqual(steps, ["old asked", "says stillOpen"])
     }
 
     func testOneThatWasAlreadyQuittingDoesNotTurnTheNextAway() async {
         let last = copy("last", opened: 1)
         last.quit()
-        let refusal = await copy("next", opened: 2).makeRoom(among: [last])
-        XCTAssertNil(refusal)
+        let isAlone = await isAlone(copy("next", opened: 2), among: [last])
+        XCTAssertTrue(isAlone)
         XCTAssertEqual(steps, ["last asked", "last gone"])
+    }
+
+    func testOneThatQuitsWhileTheAlertIsOpenMakesRoomAfterAll() async {
+        var hasQuit = false
+        let other = OpenCopy(build: "31", isInApplications: true, opened: .now, pid: 1, quit: {}, hasQuit: { hasQuit })
+        let isAlone = await copy("new", build: "30").makeRoom(among: [other]) { _ in hasQuit = true }
+        XCTAssertTrue(isAlone)
     }
 }

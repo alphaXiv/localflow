@@ -36,14 +36,16 @@ struct Preferences: View {
 
             if flow.state == .needsDownload {
                 HStack {
-                    Text("First, download the speech models from Hugging Face (4.08 GB).")
+                    Text("First, download the speech models from Hugging Face (\(size(Models.size))).")
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer()
                     Button("Download Models") { host.send(.prepare) }.buttonStyle(.borderedProminent)
                 }
             } else if flow.state == .installing {
-                ProgressView(value: flow.progress)
-                    .accessibilityLabel("Preparing speech models")
+                ProgressView(value: Double(flow.downloaded), total: Double(Models.size)) { EmptyView() } currentValueLabel: {
+                    Text("\(size(flow.downloaded)) of \(size(Models.size))").monospacedDigit()
+                }
+                .accessibilityLabel("Preparing speech models")
             }
 
             if let issue = flow.issue {
@@ -102,26 +104,26 @@ struct Preferences: View {
                 Toggle(isOn: Binding(get: { flow.login }, set: { host.send(.login($0)) })) {
                     HStack { Text("Open at login"); Spacer() }
                 }
-                Divider()
-                Toggle(isOn: options.check) {
+            }
+
+            group("For training") {
+                Toggle(isOn: options.buildsDataset) {
                     HStack {
-                        details("Check before pasting", "Opens each dictation in a box to edit. Press Return to paste it.")
+                        details("Dataset building mode",
+                                "Opens each dictation in a box to check. Pasting it also keeps the recording, its text and your edits in your home folder under LocalFlowData/dictations. Nothing is uploaded.")
                         Spacer()
                     }
                 }
-                Divider()
-                Toggle(isOn: options.save) {
-                    HStack {
-                        details("Save for training",
-                                "Pressing Return also keeps the recording, its text and your edits in LocalFlowData/dictations in your home folder.")
-                        Spacer()
+                if flow.options.buildsDataset {
+                    Divider()
+                    input("Second microphone", Binding(get: { flow.options.secondMicrophoneUID ?? Microphone.builtIn ?? "" },
+                                                       set: { options.wrappedValue.secondMicrophoneUID = $0 }), none: "Off")
+                    if let result = flow.secondMicrophone {
+                        Text(result).font(.callout).foregroundStyle(.secondary)
                     }
-                }.disabled(!flow.options.check)
-                input("Second microphone", options.secondMicrophoneUID, none: "Off").disabled(!flow.options.check || !flow.options.save)
-                if flow.options.secondInput != nil, let result = flow.secondMicrophone {
-                    Text(result).font(.callout).foregroundStyle(.secondary)
                 }
                 if flow.saved {
+                    Divider()
                     HStack {
                         Button("Open Folder") { host.send(.openSaved) }
                         Button("Delete All…") { confirmingDelete = true }
@@ -133,13 +135,13 @@ struct Preferences: View {
                     }
                 }
             }
-            .toggleStyle(.switch)
 
             if flow.state != .failed {
                 Text(footer)
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
+        .toggleStyle(.switch)
         .padding(.horizontal, 24).padding(.bottom, 20).padding(.top, 10)
         .frame(width: 498)
         .fixedSize(horizontal: false, vertical: true)
@@ -147,6 +149,8 @@ struct Preferences: View {
         .onReceive(NotificationCenter.default.publisher(for: AVCaptureDevice.wasConnectedNotification)) { _ in refreshDevices() }
         .onReceive(NotificationCenter.default.publisher(for: AVCaptureDevice.wasDisconnectedNotification)) { _ in refreshDevices() }
     }
+
+    private func size(_ bytes: Int) -> String { bytes.formatted(.byteCount(style: .file, spellsOutZero: false)) }
 
     private var footer: String {
         if flow.state == .needsDownload {

@@ -38,6 +38,24 @@ final class DictationTests: XCTestCase {
         await fulfillment(of: [secondStopped], timeout: 5)
     }
 
+    func testTheSecondMicrophoneIsThisMacsOwnUntilSomeoneChooses() {
+        var options = SettingsState.Options()
+        options.buildsDataset = true
+        options.secondMicrophoneUID = nil
+        XCTAssertEqual(options.secondInput(beside: "Earbuds", builtIn: "Mac"), "Mac")
+        XCTAssertNil(options.secondInput(beside: "Mac", builtIn: "Mac"), "It already hears every word")
+        XCTAssertNil(options.secondInput(beside: "Earbuds", builtIn: nil), "Not every Mac has one")
+
+        options.secondMicrophoneUID = "Phone"
+        XCTAssertEqual(options.secondInput(beside: "Earbuds", builtIn: "Mac"), "Phone")
+        options.buildsDataset = false
+        XCTAssertNil(options.secondInput(beside: "Earbuds", builtIn: "Mac"), "Nothing would be saved")
+
+        options.buildsDataset = true
+        options.secondMicrophoneUID = ""
+        XCTAssertNil(options.secondInput(beside: "Earbuds", builtIn: "Mac"), "Off is a choice too")
+    }
+
     func testWhatIsHeardJustAfterTheReleaseIsKept() async throws {
         let format = try CMAudioFormatDescription(audioStreamBasicDescription: .init(
             mSampleRate: 16_000, mFormatID: kAudioFormatLinearPCM, mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
@@ -89,6 +107,11 @@ final class DictationTests: XCTestCase {
     }
 
     @MainActor
+    private func actionsAreHandled() async {
+        for _ in 0..<100 { await Task.yield() }
+    }
+
+    @MainActor
     func testAKeyThatDoesNothingElseStartsOnItsWayDown() async throws {
         let listener = ShortcutListener(toggle: .dictation, hold: .rightOption)
         var actions: [ShortcutGesture.Action] = []
@@ -135,7 +158,7 @@ final class DictationTests: XCTestCase {
         _ = listener.receive(click, type: .leftMouseDown)
         key.timestamp += 1_100_000_000
         _ = listener.receive(key, type: .keyUp)
-        await Task.yield()
+        await actionsAreHandled()
         XCTAssertEqual(actions, [.toggle, .finish], "Letting go of a long press ends it")
         XCTAssertEqual(listener.pressed.seconds, 5)
     }
@@ -148,8 +171,11 @@ final class DictationTests: XCTestCase {
         listener.canStart = { actions.isEmpty }
         let key = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 176, keyDown: true))
 
-        for type: CGEventType in [.keyDown, .keyUp, .keyDown, .keyUp] { _ = listener.receive(key, type: type) }
-        await Task.yield()
+        for type: CGEventType in [.keyDown, .keyUp, .keyDown] { _ = listener.receive(key, type: type) }
+        await actionsAreHandled()
+        XCTAssertEqual(actions, [.toggle], "The second press ends it when it is let go")
+        _ = listener.receive(key, type: .keyUp)
+        await actionsAreHandled()
         XCTAssertEqual(actions, [.toggle, .toggle])
     }
 
@@ -165,7 +191,7 @@ final class DictationTests: XCTestCase {
         _ = listener.receive(key, type: .keyDown)
         XCTAssertFalse(listener.receive(letter, type: .keyDown), "The letter still reaches the app")
         _ = listener.receive(key, type: .keyUp)
-        await Task.yield()
+        await actionsAreHandled()
         XCTAssertEqual(actions, [.toggle, .takeBack])
     }
 

@@ -123,6 +123,8 @@ final class ShortcutListener {
     /// Whether keys can be kept from other apps.
     var filtering = false
     private var pending: Task<Void, Never>?
+    /// Actions sent but not handled yet. One of them may be a start.
+    private var unhandled = 0
     var toggle: Trigger
     var hold: Trigger
     var onAction: (ShortcutGesture.Action) -> Void = { _ in }
@@ -249,7 +251,7 @@ final class ShortcutListener {
         if (down && !click) || key == hold.rawValue { pending?.cancel() }
         let input = systemKey && !consume ? nil : key
         guard let action = gesture.change(key: input, down: down, toggle: toggle, hold: hold,
-                                          reopens: reopens, starts: canStart(), long: isLong) else { return consume }
+                                          reopens: reopens, starts: canStart() && unhandled == 0, long: isLong) else { return consume }
         if action == .waitForHold {
             pending = Task {
                 for _ in 0..<2 {
@@ -258,7 +260,11 @@ final class ShortcutListener {
                 }
             }
         } else {
-            Task { onAction(action) }
+            unhandled += 1
+            Task {
+                unhandled -= 1
+                onAction(action)
+            }
         }
         return consume
     }
