@@ -125,7 +125,7 @@ final class EditBoxTests: XCTestCase {
         XCTAssertFalse(box.isOpen)
 
         await wait { mac.rows.count == 2 && box.isPasted }
-        XCTAssertEqual(mac.pasted, ["restart the cloud\nnow"])
+        XCTAssertEqual(mac.pasted, ["restart the cloud\nnow "])
         let row = try XCTUnwrap(mac.rows.last)
         XCTAssertEqual(row.wrote, "restart the clod")
         XCTAssertEqual(row.after, "restart the cloud\nnow")
@@ -171,7 +171,7 @@ final class EditBoxTests: XCTestCase {
         XCTAssertEqual(box.frame.maxY, screen.maxY - 14)
         try press(kVK_Return, "\r", in: box)
         await wait { box.isPasted }
-        XCTAssertEqual(mac.pasted, ["see you at noons"])
+        XCTAssertEqual(mac.pasted, ["see you at noons "])
         XCTAssertEqual(landed, 1)
     }
 
@@ -188,7 +188,7 @@ final class EditBoxTests: XCTestCase {
         await wait { box.isPasted }
         await wait { mac.clipboard.string(forType: .string) == "copied before" }
         XCTAssertEqual(mac.clipboard.string(forType: .string), "copied before")
-        XCTAssertEqual(mac.pasted, ["see you at noon"])
+        XCTAssertEqual(mac.pasted, ["see you at noon "])
         XCTAssertEqual(mac.shown.count, shown)
         XCTAssertFalse(box.isOpen)
     }
@@ -209,7 +209,7 @@ final class EditBoxTests: XCTestCase {
         try send(.keyUp, kVK_Return, "\r", to: box)
         XCTAssertFalse(box.isOpen)
         await wait { !mac.pasted.isEmpty }
-        XCTAssertEqual(mac.pasted, ["see you at noon"])
+        XCTAssertEqual(mac.pasted, ["see you at noon "])
     }
 
     @MainActor
@@ -247,9 +247,9 @@ final class EditBoxTests: XCTestCase {
         mac.paste()
         mac.takesPastes = true
         try await Task.sleep(for: .milliseconds(1_500))
-        XCTAssertEqual(mac.clipboard.string(forType: .string), "bring a coat")
+        XCTAssertEqual(mac.clipboard.string(forType: .string), "bring a coat ")
         await wait { mac.pasted.count == 3 }
-        XCTAssertEqual(mac.pasted, ["see you at noon", "bring a coat", "and an umbrella"])
+        XCTAssertEqual(mac.pasted, ["see you at noon ", "bring a coat ", "and an umbrella "])
         await wait { mac.clipboard.string(forType: .string) == "copied before" }
         XCTAssertEqual(mac.clipboard.string(forType: .string), "copied before")
     }
@@ -265,12 +265,12 @@ final class EditBoxTests: XCTestCase {
         mac.frontApp = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first
         second.reopen()
         try await Task.sleep(for: .milliseconds(2_500))
-        XCTAssertEqual(mac.pasted, ["see you at noon"])
+        XCTAssertEqual(mac.pasted, ["see you at noon "])
         XCTAssertTrue(second.isOpen)
 
         try press(kVK_Return, "\r", in: second)
         await wait { mac.pasted.count == 2 }
-        XCTAssertEqual(mac.pasted, ["see you at noon", "bring a coat"])
+        XCTAssertEqual(mac.pasted, ["see you at noon ", "bring a coat "])
     }
 
     @MainActor
@@ -297,12 +297,12 @@ final class EditBoxTests: XCTestCase {
             XCTAssertTrue(box.isOpen)
             XCTAssertTrue(box.text.string.hasSuffix("see you at noons"))
         }
-        XCTAssertEqual(mac.pasted, ["see you at noons see you at noon"], "not what was copied before")
+        XCTAssertEqual(mac.pasted, ["see you at noons see you at noon "], "not what was copied before")
 
         mac.takesPastes = true
         try press(kVK_Return, "\r", in: box)
         await wait { mac.pasted.count == 2 }
-        XCTAssertEqual(mac.pasted.last, box.text.string)
+        XCTAssertEqual(mac.pasted.last, box.text.string + " ")
         try FileManager.default.removeItem(at: mac.folder.deletingLastPathComponent())
     }
 
@@ -326,7 +326,7 @@ final class EditBoxTests: XCTestCase {
         XCTAssertEqual(box.text.string, "see you at noon bring a coats")
         try press(kVK_Return, "\r", in: box)
         await wait { !mac.pasted.isEmpty }
-        XCTAssertEqual(mac.pasted, ["see you at noon bring a coats"])
+        XCTAssertEqual(mac.pasted, ["see you at noon bring a coats "])
     }
 
     @MainActor
@@ -366,7 +366,7 @@ final class EditBoxTests: XCTestCase {
             mac.paste()
         }
         await EditBox.pastes?.value
-        XCTAssertEqual(mac.pasted, ["see you at noon", "bring bread"])
+        XCTAssertEqual(mac.pasted, ["see you at noon ", "bring bread "])
         XCTAssertEqual(mac.clipboard.string(forType: .string), "copied before")
         XCTAssertEqual(EditBox.unsent, [])
     }
@@ -448,28 +448,6 @@ final class EditBoxTests: XCTestCase {
     }
 
     @MainActor
-    func testTheCountStartsOverAfterEverythingWasDeleted() async throws {
-        let mac = Mac(), few = mac.box(), more = mac.box(), last = mac.box()
-        dictate("see you", in: few)
-        try press(kVK_Return, "\r", in: few)
-        dictate("bring a warm coat and good shoes on Friday", in: more)
-        await wait { EditBox.tally?.words == 2 }
-        XCTAssertEqual(EditBox.tally?.words, 2)
-
-        EditBox.deletions += 1
-        try FileManager.default.removeItem(at: mac.folder)
-        XCTAssertNil(EditBox.tally)
-        dictate("and an umbrella", in: more)
-        try press(kVK_Return, "\r", in: more)
-        dictate("see you", in: last)
-        await wait { EditBox.tally != nil }
-        XCTAssertEqual(EditBox.tally?.words, 3)
-        last.close()
-        await wait { more.isPasted }
-        try FileManager.default.removeItem(at: mac.folder.deletingLastPathComponent())
-    }
-
-    @MainActor
     func testALateSecondRecordingJoinsItsRowUnlessEverythingWasDeleted() async throws {
         for isDeleted in [false, true] {
             let mac = Mac(), box = mac.box()
@@ -493,7 +471,7 @@ final class EditBoxTests: XCTestCase {
             try type("s", in: box)
             try press(kVK_Return, "\r", in: box)
             await wait { box.isPasted }
-            XCTAssertEqual(mac.pasted, ["bring a coats"])
+            XCTAssertEqual(mac.pasted, ["bring a coats "])
             XCTAssertEqual(mac.rows.last?.recordings.map(\.microphone), ["Desk Mic"])
 
             if isDeleted {
@@ -558,7 +536,7 @@ final class EditBoxTests: XCTestCase {
                    began: Date(timeIntervalSince1970: 0))
         try press(kVK_Return, "\r", in: box)
         await wait { box.isPasted }
-        XCTAssertEqual(mac.pasted, ["bring a coat"])
+        XCTAssertEqual(mac.pasted, ["bring a coat "])
         XCTAssertEqual(mac.rows.count, 0)
     }
 
@@ -586,7 +564,7 @@ final class EditBoxTests: XCTestCase {
         XCTAssertGreaterThan(box.text.caretPoint(at: 13).x, pill.maxX, "a letter is no punctuation")
         try press(kVK_Return, "\r", in: box)
         await wait { box.isPasted }
-        XCTAssertEqual(mac.pasted, ["restart the clods, then go"])
+        XCTAssertEqual(mac.pasted, ["restart the clods, then go "])
 
         for marks in ["?", ".”"] {
             let other = mac.box()
@@ -671,7 +649,7 @@ final class EditBoxTests: XCTestCase {
 
         try press(kVK_Return, "\r", in: box)
         await wait { box.isPasted }
-        XCTAssertEqual(mac.pasted, ["restart the cloud by nine on"])
+        XCTAssertEqual(mac.pasted, ["restart the cloud by nine on "])
         let row = try XCTUnwrap(mac.rows.last), doubts = try XCTUnwrap(row.doubts)
         XCTAssertEqual(doubts.map(\.asked), [["clod", "cloud"], ["nine", "noon"], ["in", "on"], ["Friday", ""]])
         XCTAssertEqual(doubts.map(\.outcome), [.arrow, .arrow, .unchecked, .arrow])
@@ -775,7 +753,7 @@ final class EditBoxTests: XCTestCase {
         XCTAssertEqual(box.text.string, "restart the \u{FFFC} by noon on Friday")
         try press(kVK_Return, "\r", in: box)
         await wait { box.isPasted }
-        XCTAssertEqual(mac.pasted, ["restart the clod by noon on Friday"])
+        XCTAssertEqual(mac.pasted, ["restart the clod by noon on Friday "])
         XCTAssertEqual(mac.rows.map(\.after), ["restart the clod", "by noon on Friday"])
         try FileManager.default.removeItem(at: mac.folder.deletingLastPathComponent())
     }
@@ -989,7 +967,7 @@ final class EditBoxTests: XCTestCase {
         try type("  👍 now ", in: box)
         try press(kVK_Return, "\r", in: box)
         await wait { box.isPasted }
-        XCTAssertEqual(mac.pasted, ["  👍 now join Wi-Fi-Fi at home now by tomorrow"])
+        XCTAssertEqual(mac.pasted, ["  👍 now join Wi-Fi-Fi at home now by tomorrow "])
         let rows = mac.rows.prefix(2)
         XCTAssertEqual(rows.map(\.after), ["👍 now join Wi-Fi-Fi at home now", "by tomorrow"])
         XCTAssertEqual(rows.map { $0.doubts?.map(\.pasted) }, [["Wi-Fi", "now"], ["by"]])
@@ -1121,7 +1099,7 @@ final class EditBoxTests: XCTestCase {
         XCTAssertEqual(mac.rows.last?.phrases[0].heard, ["whisper": "heard again"])
         XCTAssertNil(mac.rows.last?.doubts, "nobody saw them")
         await wait { late.isPasted }
-        XCTAssertEqual(mac.pasted, ["bring a coat"])
+        XCTAssertEqual(mac.pasted, ["bring a coat "])
         try FileManager.default.removeItem(at: mac.folder.deletingLastPathComponent())
     }
 
@@ -1219,7 +1197,7 @@ final class EditBoxTests: XCTestCase {
         try type(" noon", in: box)
         try press(kVK_Return, "\r", in: box)
         await wait { !mac.pasted.isEmpty }
-        XCTAssertEqual(mac.pasted, ["see you at noon"])
+        XCTAssertEqual(mac.pasted, ["see you at noon "])
     }
 
     @MainActor
@@ -1238,7 +1216,7 @@ final class EditBoxTests: XCTestCase {
             let pasted = mac.pasted.count
             try press(kVK_Return, "\r", in: box)
             await wait { mac.pasted.count > pasted }
-            XCTAssertEqual(mac.pasted.last, box.text.string)
+            XCTAssertEqual(mac.pasted.last, box.text.string + " ")
             mac.frontApp = .current
         }
 
@@ -1278,7 +1256,7 @@ final class EditBoxTests: XCTestCase {
         box.reopen()
         try press(kVK_Return, "\r", in: box)
         await wait { !mac.pasted.isEmpty }
-        XCTAssertEqual(mac.pasted, ["never mind"])
+        XCTAssertEqual(mac.pasted, ["never mind "])
     }
 
     @MainActor
@@ -1306,7 +1284,7 @@ final class EditBoxTests: XCTestCase {
         box.write("and")
         try press(kVK_Return, "\r", in: box)
         await wait { !mac.pasted.isEmpty }
-        XCTAssertEqual(mac.pasted, ["Buy milk and bred today."])
+        XCTAssertEqual(mac.pasted, ["Buy milk and bred today. "])
         XCTAssertEqual(mac.rows.map(\.after), ["Buy milk today.", "and bred"])
         XCTAssertEqual(Set(mac.rows.map(\.box)).count, 1)
 
@@ -1318,7 +1296,7 @@ final class EditBoxTests: XCTestCase {
         XCTAssertEqual(mac.rows.suffix(2).map(\.after), ["Buy milk today.", "and bread"])
         XCTAssertEqual(Set(mac.rows.map(\.id)).count, 2, "a correction replaces what was saved")
         await wait { mac.pasted.count == 2 }
-        XCTAssertEqual(mac.pasted.last, "Buy milk and bread today.")
+        XCTAssertEqual(mac.pasted.last, "Buy milk and bread today. ")
         try FileManager.default.removeItem(at: mac.folder.deletingLastPathComponent())
     }
 
@@ -1333,7 +1311,7 @@ final class EditBoxTests: XCTestCase {
         XCTAssertEqual(box.text.string, "keep this")
         try press(kVK_Return, "\r", in: box)
         await wait { !mac.pasted.isEmpty }
-        XCTAssertEqual(mac.pasted, ["keep this"])
+        XCTAssertEqual(mac.pasted, ["keep this "])
         try FileManager.default.removeItem(at: mac.folder.deletingLastPathComponent())
     }
 

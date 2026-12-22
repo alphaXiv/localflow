@@ -11,12 +11,21 @@ final class Microphone: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, 
         var samples: [Float] = []
         /// When the first sample was heard and the last one ended, on the Mac's own clock.
         var start = CMTime.invalid, end = CMTime.invalid
+        /// When the key that asked for it went down, on the same clock.
+        var pressed = CMTime.invalid
         /// The raw `AVCaptureDevice.MicrophoneMode` in use.
         var mode: Int?
 
         /// Longer than the samples if some were lost.
         var seconds: Double? {
             let seconds = (end - start).seconds
+            return seconds.isFinite ? seconds : nil
+        }
+
+        /// How long after the key the first sound came. A microphone sends zeros until it is awake.
+        var soundAfter: Double? {
+            guard let first = samples.firstIndex(where: { $0 != 0 }) else { return nil }
+            let seconds = (start - pressed).seconds + Double(first) / Double(sampleRate)
             return seconds.isFinite ? seconds : nil
         }
 
@@ -39,10 +48,10 @@ final class Microphone: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, 
 
     private let queue: DispatchQueue
     private var starting: DispatchWorkItem?
-    private var session: AVCaptureSession?
+    var session: AVCaptureSession?
     private var audio = Audio()
 
-    enum Event { case started(String), level(CGFloat, Int), unavailable, disconnected }
+    enum Event { case started(String, isWireless: Bool), level(CGFloat, Int), unavailable, disconnected }
     private let report: @MainActor @Sendable (Microphone, Event) -> Void
 
     init(on queue: DispatchQueue = Microphone.mainQueue, report: @escaping @MainActor @Sendable (Microphone, Event) -> Void) {
@@ -50,7 +59,7 @@ final class Microphone: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, 
         self.report = report
     }
 
-    func start(uid: String) {
+    func start(uid: String, pressed: CMTime = .invalid) {
         let starting = DispatchWorkItem { [self] in
             let device = uid.isEmpty ? AVCaptureDevice.default(for: .audio) : AVCaptureDevice(uniqueID: uid)
             guard let device, device.hasMediaType(.audio), device.isConnected,
@@ -60,6 +69,7 @@ final class Microphone: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, 
             }
 
             audio.name = device.localizedName
+            audio.pressed = pressed
             let capture = AVCaptureSession()
             let output = AVCaptureAudioDataOutput()
             output.audioSettings = [
@@ -81,7 +91,9 @@ final class Microphone: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, 
             center.addObserver(self, selector: #selector(disconnected), name: AVCaptureSession.runtimeErrorNotification, object: capture)
             capture.startRunning()
             audio.mode = AVCaptureDevice.activeMicrophoneMode.rawValue
-            Task { @MainActor in report(self, .started(device.uniqueID)) }
+            let wireless = [kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE, kAudioDeviceTransportTypeContinuityCaptureWireless]
+            let isWireless = wireless.contains(UInt32(bitPattern: device.transportType))
+            Task { @MainActor in report(self, .started(device.uniqueID, isWireless: isWireless)) }
         }
         self.starting = starting
         queue.async(execute: starting)
@@ -99,11 +111,12 @@ final class Microphone: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, 
         }
     }
 
-    func stop(_ completion: (@MainActor @Sendable (Audio) -> Void)? = nil) {
+    /// Keeps listening for `tail` seconds, because the last word can still be on its way.
+    func stop(after tail: TimeInterval = 0, _ completion: (@MainActor @Sendable (Audio) -> Void)? = nil) {
         // Behind a microphone that is slow to connect, this one may not have had its turn. Now it needs none.
         starting?.cancel()
         starting = nil
-        queue.async { [self] in
+        queue.asyncAfter(deadline: .now() + tail) { [self] in
             NotificationCenter.default.removeObserver(self)
             if let completion {
                 Task { @MainActor [audio] in completion(audio) }

@@ -320,7 +320,7 @@ final class EditBoxView: NSView {
 
 /// A few words, a key or both, in the row under the text.
 final class BoxButton: NSButton {
-    enum Part: Equatable { case text(String), strong(String), cap(String), chip(String), lock }
+    enum Part: Equatable { case text(String), strong(String), cap(String), chip(String) }
 
     var parts: [Part] = [] {
         didSet {
@@ -328,7 +328,7 @@ final class BoxButton: NSButton {
             let words = parts.compactMap { part in
                 switch part {
                 case .text(let words), .strong(let words), .chip(let words): words
-                case .cap, .lock: nil
+                case .cap: nil
                 }
             }
             setAccessibilityLabel((words.isEmpty ? caps : words).joined(separator: " "))
@@ -370,7 +370,6 @@ final class BoxButton: NSButton {
         case .strong(let words): Look.text(words, .semibold, Look.ink)
         case .cap(let name): Look.text(name, size: 11.5, .medium, isMain && isLit ? .white : Look.capInk)
         case .chip(let words): Look.text(words, .semibold, .white)
-        case .lock: NSAttributedString()
         }
     }
 
@@ -381,7 +380,6 @@ final class BoxButton: NSButton {
         case .strong: min(words, 170)
         case .cap: max(22, words + 12)
         case .chip: min(words + 20, 170)
-        case .lock: 11
         }
     }
 
@@ -410,7 +408,6 @@ final class BoxButton: NSButton {
             case .cap where isMain: Look.fill(box, radius: 5, Look.wash)
             case .cap: Look.key(box, radius: 5)
             case .chip: Look.fill(box, radius: 10.5, Look.lit)
-            case .lock: drawLock(in: box)
             case .text, .strong: break
             }
 
@@ -421,14 +418,6 @@ final class BoxButton: NSButton {
                        options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
             x += width + 6
         }
-    }
-
-    private func drawLock(in box: NSRect) {
-        let symbol = NSImage(systemSymbolName: "lock.fill", accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 11.5, weight: .regular).applying(.init(paletteColors: [isPointed ? Look.ink : Look.quiet])))
-        guard let symbol else { return }
-        symbol.draw(in: NSRect(x: box.midX - symbol.size.width / 2, y: box.midY - symbol.size.height / 2, width: symbol.size.width, height: symbol.size.height),
-                    from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
     }
 
     /// A small bounce when the last doubt is gone.

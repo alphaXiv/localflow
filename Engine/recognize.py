@@ -402,7 +402,9 @@ def _turbo_transcript(whisper_model, audio: np.ndarray) -> str:
     """What Whisper writes by itself. Unlike the scorer, it hears the full 30-second window."""
     mel = log_mel_spectrogram(pad_or_trim(mx.array(audio)), n_mels=whisper_model.dims.n_mels)[None].astype(mx.float16)
     features = _encode_window(whisper_model, mel, gives_way=True)
-    task = DecodingTask(whisper_model, DecodingOptions(language="en", without_timestamps=True, suppress_blank=False))
+    # Without a penalty of its own, the ranker divides by the length of the text, which is 0 when nobody speaks.
+    options = DecodingOptions(language="en", without_timestamps=True, suppress_blank=False, length_penalty=0)
+    task = DecodingTask(whisper_model, options)
     task.logit_filters.append(_GiveWay())
     return _guard_transcript(task.run(features)[0].text, len(audio) / SAMPLE_RATE)
 

@@ -1,4 +1,5 @@
 import AppKit
+import CoreMedia
 
 enum Trigger: Int, CaseIterable, Identifiable, Codable {
     case fn = 63, dictation = 176
@@ -38,12 +39,14 @@ enum Trigger: Int, CaseIterable, Identifiable, Codable {
 }
 
 struct ShortcutGesture {
-    enum Action { case toggle, waitForHold, beginHold, endHold, cancelHold, tap, cancel, reopen, paste }
-    private enum State { case idle, tapping, pending, started, holding, reopening }
+    enum Action { case toggle, finish, takeBack, waitForHold, beginHold, endHold, cancelHold, tap, cancel, reopen, paste }
+    private enum State { case idle, tapping, pressed, pending, started, holding, reopening }
     private var state = State.idle
 
-    /// With `reopens`, a tap of either key brings the last dictation back.
-    mutating func change(key: Int?, down: Bool, toggle: Trigger, hold: Trigger, reopens: Bool = false) -> Action? {
+    /// With `reopens`, a tap of either key brings the last dictation back. With `starts`, a hands-free key that does
+    /// nothing else starts on its way down, and the end of a `long` press finishes what it started.
+    mutating func change(key: Int?, down: Bool, toggle: Trigger, hold: Trigger,
+                         reopens: Bool = false, starts: Bool = false, long: Bool = false) -> Action? {
         let isDictationKey = key == toggle.rawValue || key == hold.rawValue
         if reopens, down, isDictationKey, state == .idle {
             state = .reopening
@@ -60,13 +63,18 @@ struct ShortcutGesture {
                 state = .idle
                 return .cancel
             }
-            let recording = state == .started || state == .holding
+            let was = state, recording = was == .pressed || was == .started || was == .holding
             if recording, key == 1000 || key == 1001 { return nil }
-            guard state == .idle else {
+            guard was == .idle else {
                 state = .idle
-                return recording ? .cancelHold : nil
+                return was == .pressed ? .takeBack : recording ? .cancelHold : nil
             }
             if key == toggle.rawValue {
+                // Fn and the modifiers go down for every shortcut, so they wait for the release.
+                if starts, toggle.flag.isEmpty {
+                    state = .pressed
+                    return .toggle
+                }
                 state = .tapping
             } else if key == hold.rawValue {
                 state = .pending
@@ -75,9 +83,9 @@ struct ShortcutGesture {
             return nil
         }
 
-        if key == toggle.rawValue, state == .tapping {
-            state = .idle
-            return .toggle
+        if key == toggle.rawValue, state == .tapping || state == .pressed {
+            defer { state = .idle }
+            return state == .tapping ? .toggle : long ? .finish : nil
         }
         if key == hold.rawValue {
             let was = state
@@ -85,7 +93,7 @@ struct ShortcutGesture {
             switch was {
             case .holding: return .endHold
             case .pending, .started: return .tap
-            case .idle, .tapping, .reopening: return nil
+            case .idle, .tapping, .pressed, .reopening: return nil
             }
         }
         return nil
@@ -100,7 +108,7 @@ struct ShortcutGesture {
         case .started:
             state = .holding
             return nil
-        case .idle, .tapping, .holding, .reopening:
+        case .idle, .tapping, .pressed, .holding, .reopening:
             return nil
         }
     }
@@ -122,6 +130,10 @@ final class ShortcutListener {
     var ownsReturn: () -> Bool = { false }
     /// Whether ⇧ with a dictation key has something to bring back.
     var canReopen: () -> Bool = { false }
+    /// Whether a dictation could start now.
+    var canStart: () -> Bool = { false }
+    /// When a dictation key last went down, on the Mac's own clock.
+    private(set) var pressed = CMTime.invalid
 
     init(toggle: Trigger, hold: Trigger) {
         self.toggle = toggle
@@ -213,11 +225,20 @@ final class ShortcutListener {
 
         let systemKey = key == Trigger.fn.rawValue || key == Trigger.dictation.rawValue
         let modifiers = event.flags.intersection([.maskControl, .maskCommand, .maskAlternate, .maskShift])
+        let isDictationKey = key == toggle.rawValue || key == hold.rawValue
+        var isLong = false
+        if isDictationKey, let event = NSEvent(cgEvent: event) {
+            // This can run late, so a press is timed by its own events.
+            let time = CMTime(seconds: event.timestamp, preferredTimescale: 1_000_000_000)
+            isLong = (time - pressed).seconds >= 1
+            if down { pressed = time }
+        }
+
         let isShifted = event.flags.contains(.maskShift) && event.flags.isDisjoint(with: [.maskControl, .maskCommand])
-        let reopens = isShifted && down && (key == toggle.rawValue || key == hold.rawValue) && canReopen()
+        let reopens = isShifted && down && isDictationKey && canReopen()
         let consume: Bool
         if systemKey && down {
-            consume = (modifiers.isEmpty || reopens) && (key == toggle.rawValue || key == hold.rawValue)
+            consume = (modifiers.isEmpty || reopens) && isDictationKey
             if consume { captured.insert(key) }
         } else {
             consume = down && captured.contains(key) || systemKey && captured.remove(key) != nil
@@ -227,7 +248,8 @@ final class ShortcutListener {
         let click = key == 1000 || key == 1001
         if (down && !click) || key == hold.rawValue { pending?.cancel() }
         let input = systemKey && !consume ? nil : key
-        guard let action = gesture.change(key: input, down: down, toggle: toggle, hold: hold, reopens: reopens) else { return consume }
+        guard let action = gesture.change(key: input, down: down, toggle: toggle, hold: hold,
+                                          reopens: reopens, starts: canStart(), long: isLong) else { return consume }
         if action == .waitForHold {
             pending = Task {
                 for _ in 0..<2 {

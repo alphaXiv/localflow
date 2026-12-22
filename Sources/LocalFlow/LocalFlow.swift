@@ -9,10 +9,10 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
     package static func run() {
         signal(SIGPIPE, SIG_IGN)
         let app = NSApplication.shared
-        let delegate = LocalFlow()
+        let launch = Launch()
         app.setActivationPolicy(.accessory)
-        app.delegate = delegate
-        withExtendedLifetime(delegate) { app.run() }
+        app.delegate = launch
+        withExtendedLifetime(launch) { app.run() }
     }
 
     var settings = SettingsState()
@@ -55,6 +55,7 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.settings.state == .recording && self?.dictation?.box != nil && !EditBox.onScreen.contains(where: \.isKeyWindow)
         }
         listener.canReopen = { [weak self] in self?.canReopen == true }
+        listener.canStart = { [weak self] in self?.canStart == true }
         refreshPermissions()
         if let revision, (try? Models.isAccepted(revision, contents: contents)) != true {
             settings.state = .needsDownload
@@ -166,7 +167,7 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.removeAllItems()
         let title = settings.microphoneAllowed ? "LocalFlow" : "Allow Microphone in Settings"
         menu.addItem(withTitle: settings.state == .ready ? title : settings.state.rawValue, action: nil, keyEquivalent: "")
-        if settings.state == .ready && settings.microphoneAllowed {
+        if canStart {
             menu.addItem(withTitle: "Start Dictation", action: #selector(startFromMenu), keyEquivalent: "").target = self
         } else if settings.state == .recording {
             menu.addItem(withTitle: "Finish Dictation", action: #selector(finish), keyEquivalent: "").target = self
@@ -347,9 +348,12 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func handle(_ action: ShortcutGesture.Action) {
         switch action {
         case .toggle:
-            if settings.state == .recording { finish() } else { begin(handsFree: true) }
+            if settings.state == .recording { finish() } else { begin(handsFree: true, pressed: listener.pressed) }
+        case .finish: finish()
+        case .takeBack:
+            if settings.state == .recording { cancel() }
         case .beginHold:
-            if settings.state == .ready { begin(handsFree: false) }
+            if settings.state == .ready { begin(handsFree: false, pressed: listener.pressed) }
         case .cancelHold, .tap:
             if settings.state == .recording && !handsFree { cancel() }
             if action == .tap, settings.options.hold == .fn { FnKey.showEmoji() }
@@ -364,8 +368,10 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func begin(handsFree: Bool) {
-        guard settings.state == .ready, settings.microphoneAllowed else {
+    private var canStart: Bool { settings.state == .ready && settings.microphoneAllowed }
+
+    private func begin(handsFree: Bool, pressed: CMTime = .invalid) {
+        guard canStart else {
             if settings.state != .recording && settings.state != .transcribing && settings.state != .discarding { showSettings() }
             return
         }
@@ -378,7 +384,8 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let mic = Microphone { [weak self] mic, event in
             guard let self, let take = self.dictation, take.mic === mic, self.settings.state == .recording else { return }
             switch event {
-            case .started(let uid):
+            case .started(let uid, let isWireless):
+                take.isWireless = isWireless
                 guard let other = self.settings.options.secondInput else { return }
                 guard other != uid else {
                     self.settings.secondMicrophone = "Your second microphone was also the main one, so there’s one recording."
@@ -407,7 +414,7 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settings.state = .recording
         // A new dictation comes before anything the engine still does for the last one.
         if pendingDraft != nil, let recognizer { Task { await recognizer.interruptDraft() } }
-        mic.start(uid: settings.options.microphoneUID)
+        mic.start(uid: settings.options.microphoneUID, pressed: pressed)
         if checked {
             let box = EditBox.inUse ?? makeBox()
             take.box = box
@@ -589,14 +596,11 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settings.state = .transcribing
         bar.processing()
         take.box?.takeKeyboard()
+        // A wireless microphone hears the last word late.
         take.secondAudio = take.second.map { second in
-            Task {
-                // A wireless microphone hears the last word late.
-                try? await Task.sleep(for: .milliseconds(500))
-                return await withCheckedContinuation { result in second.stop { result.resume(returning: $0) } }
-            }
+            Task { await withCheckedContinuation { result in second.stop(after: 0.5) { result.resume(returning: $0) } } }
         }
-        take.mic.stop { [self] audio in
+        take.mic.stop(after: take.isWireless ? 0.5 : 0) { [self] audio in
             Task {
                 let samples = audio.samples
                 // The decoder has a single reply stream. Drain a pending draft even on cancellation.
@@ -712,9 +716,49 @@ package final class LocalFlow: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 }
 
+/// Keeps LocalFlow away from Fn, the keys and the settings until no other copy is open.
+@MainActor
+private final class Launch: NSObject, NSApplicationDelegate {
+    private var flow: LocalFlow?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let copies = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
+        let others = copies.filter { $0 != .current }.map { OpenCopy($0) }
+        Task {
+            if let refusal = await OpenCopy(.current).makeRoom(among: others) {
+                explain(refusal)
+                NSApp.terminate(nil)
+                return
+            }
+
+            let flow = LocalFlow()
+            self.flow = flow
+            NSApp.delegate = flow
+            flow.applicationDidFinishLaunching(notification)
+        }
+    }
+
+    private func explain(_ refusal: OpenCopy.Refusal) {
+        let alert = NSAlert()
+        switch refusal {
+        case .alreadyOpen:
+            alert.messageText = "LocalFlow is already open"
+            alert.informativeText = "Look for the waveform in the menu bar."
+        case .stillOpen:
+            alert.messageText = "Another LocalFlow is still open"
+            alert.informativeText = "Quit it from the waveform in the menu bar, then open this one again."
+        }
+        // The copy that stays can still ask this one to quit.
+        alert.window.preventsApplicationTerminationWhenModal = false
+        NSApp.activate()
+        alert.runModal()
+    }
+}
+
 @MainActor
 private final class Dictation {
     let mic: Microphone
+    var isWireless = false
     var second: Microphone?
     var secondAudio: Task<Microphone.Audio, Never>?
     var target: Destination?

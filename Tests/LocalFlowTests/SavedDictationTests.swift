@@ -1,4 +1,5 @@
 import Foundation
+import CoreMedia
 import XCTest
 @testable import LocalFlow
 
@@ -113,6 +114,18 @@ final class SavedDictationTests: XCTestCase {
             try files.attributesOfItem(atPath: $0.path)[.posixPermissions] as? Int
         }
         XCTAssertEqual(permissions, [0o700, 0o700, 0o600, 0o600])
+    }
+
+    func testARowSaysHowLongAfterTheKeyTheSoundCame() throws {
+        func saved(_ samples: [Float], pressed: CMTime) throws -> [String: Any] {
+            let audio = Microphone.Audio(samples: samples, start: CMTime(value: 1_025, timescale: 100), pressed: pressed)
+            let row = SavedDictation(box: UUID(), at: .now, app: nil, audio: audio, phrases: [], wrote: "Hello.")
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(row)) as? [String: Any])
+        }
+        let asleep = [Float](repeating: 0, count: 1_600), pressed = CMTime(value: 10, timescale: 1)
+        XCTAssertEqual(try XCTUnwrap(saved(asleep + [0.5], pressed: pressed)["soundAfter"] as? Double), 0.35, accuracy: 0.001)
+        XCTAssertNil(try saved(asleep, pressed: pressed)["soundAfter"])
+        XCTAssertNil(try saved(asleep + [0.5], pressed: .invalid)["soundAfter"], "Started from the menu")
     }
 
     func testEachChangeIsWeighedAgainstItsOwnPhrase() async {

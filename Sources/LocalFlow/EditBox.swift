@@ -29,10 +29,7 @@ final class EditBox: NSPanel, NSTextViewDelegate, AVAudioPlayerDelegate {
     var isOpen: Bool { Self.onScreen.contains(self) }
 
     /// How often everything saved has been deleted. Recordings from before the last time are never saved again.
-    static var deletions = 0 { didSet { (counter, tally) = (SavedTally(), nil) } }
-    private static var counter = SavedTally()
-    /// How much is saved, as last counted.
-    private(set) static var tally: SavedTally.Count?
+    static var deletions = 0
 
     let text = EditTextView(usingTextLayoutManager: false)
     private(set) lazy var view = EditBoxView(text, width: min(Look.width, area.width - 40))
@@ -78,8 +75,6 @@ final class EditBox: NSPanel, NSTextViewDelegate, AVAudioPlayerDelegate {
     var isPasted: Bool { pasted != nil }
     /// Saving failed, and the words can go without it.
     private var skipsSaving = false
-    /// Someone asked not to save these words.
-    private var staysUnsaved = false
     private var opened = ContinuousClock.now
     private var saves = 0
     /// Each recording's row as last saved. Answers that come later are added to it.
@@ -228,7 +223,6 @@ final class EditBox: NSPanel, NSTextViewDelegate, AVAudioPlayerDelegate {
         refresh()
         thread()
         fit()
-        countSaved()
     }
 
     /// Words, with a space on either side that needs one.
@@ -554,13 +548,12 @@ final class EditBox: NSPanel, NSTextViewDelegate, AVAudioPlayerDelegate {
         let name = app?.localizedName ?? "this app"
         if isListening {
             state.main = [.text("Finish"), .cap(finishKey)]
-            state.left = idle
             if isFirst, text.string.isEmpty { state.hello = "Say something. You’ll see it here before it goes into \(name)." }
         } else {
             let isClear = !unanswered.contains { !$0.isSmall }, copies = !mac.canPaste(), isAway = isFailed && !isKeyWindow
             state.play = player?.isPlaying == true ? "Stop" : takes.isEmpty ? nil : "Play"
             state.isLit = copies || checks == 0 && isClear && !isAway
-            let label = copies ? "Copy" : isOptionDown && saves(now: folder()) ? "Paste, check later" : !isClear ? "Paste best guess"
+            let label = copies ? "Copy" : isOptionDown && folder() != nil ? "Paste, check later" : !isClear ? "Paste best guess"
                 : isAway || isPasted && note != nil ? "Paste again" : "Paste into \(name)"
             state.main = [.text(label), .cap("return")]
             state.left = left(unanswered.count, held: held != nil)
@@ -572,51 +565,11 @@ final class EditBox: NSPanel, NSTextViewDelegate, AVAudioPlayerDelegate {
     private func left(_ count: Int, held isHeld: Bool) -> [(parts: [BoxButton.Part], action: () -> Void)] {
         if showsKept, let word = kept.last?.word { return [([.chip(word), .text("is in Your words")], { [weak self] in self?.onSettings() })] }
         if let offered { return [([.cap("⌘D"), .text("Always write"), .strong(offered)], { [weak self] in self?.keep() })] }
-        guard let asking else { return idle }
+        guard let asking else { return [] }
         let question = " Which did you say?" + (count > 1 ? " \(count) to go" : "")
         guard text.arrowsAnswer else { return [([.cap("tab"), .text(String(question.dropFirst()))], { [weak self] in self?.hold(1) })] }
         return [([.cap("←")], { [weak self] in self?.answer(asking, with: 0, by: .click) }),
                 ([.cap("→"), .text(isHeld ? " Or type what you said" : question)], { [weak self] in self?.answer(asking, with: 1, by: .click) })]
-    }
-
-    private func saves(now folder: URL?) -> Bool { folder != nil && !staysUnsaved }
-
-    private var idle: [(parts: [BoxButton.Part], action: () -> Void)] {
-        var words = "Nothing you say leaves this Mac"
-        if saves(now: folder()), !isFirst, let tally = Self.tally, tally.words > 0 {
-            words = "\(tally.words.formatted()) words saved on this Mac"
-        }
-        return [([.lock, .text(words)], { [weak self] in self?.showSaved() })]
-    }
-
-    /// What is saved, and the ways out of it.
-    private func showSaved() {
-        let menu = NSMenu()
-        if saves(now: folder()), let tally = Self.tally {
-            let time = Duration.seconds(tally.seconds).formatted(.units(allowed: [.hours, .minutes], width: .narrow))
-            menu.addItem(withTitle: "\(tally.words.formatted()) words and \(time) of your voice, only on this Mac", action: nil, keyEquivalent: "")
-            menu.addItem(withTitle: "Show in Finder", action: #selector(showInFinder), keyEquivalent: "").target = self
-            if saved.isEmpty { menu.addItem(withTitle: "Don’t Save This One", action: #selector(stayUnsaved), keyEquivalent: "").target = self }
-        } else {
-            menu.addItem(withTitle: "LocalFlow listens and writes here. It needs no account and no internet.", action: nil, keyEquivalent: "")
-            menu.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: "").target = self
-        }
-        menu.popUp(positioning: nil, at: NSPoint(x: 18, y: view.main.frame.minY - 4), in: view)
-    }
-
-    @objc private func showInFinder() { folder().map { _ = NSWorkspace.shared.open($0) } }
-    @objc private func showSettings() { onSettings() }
-    @objc private func stayUnsaved() {
-        staysUnsaved = true
-        refresh()
-    }
-
-    private func countSaved() {
-        guard let folder = folder() else { return }
-        Task {
-            Self.tally = await Self.counter.count(in: folder)
-            if isOpen { refresh() }
-        }
     }
 
     // MARK: Window
@@ -852,8 +805,7 @@ final class EditBox: NSPanel, NSTextViewDelegate, AVAudioPlayerDelegate {
         let words = finished.string, copies = !mac.canPaste()
         guard words.contains(where: { !$0.isWhitespace }) else { return leave() }
 
-        let folder = folder()
-        if !skipsSaving, saves(now: folder), let folder {
+        if !skipsSaving, let folder = folder() {
             if later { for take in takes.indices { takes[take].row.later = true } }
             do {
                 try save(to: folder)
@@ -888,7 +840,8 @@ final class EditBox: NSPanel, NSTextViewDelegate, AVAudioPlayerDelegate {
         guard opened == asked else { return }
         if let obstacle = obstacle(to: app) { return open(keyboard: true, noting: obstacle) }
 
-        let offer = PasteOffer(words, on: mac.clipboard)
+        // What comes next, typed or dictated, would otherwise touch the last word.
+        let offer = PasteOffer(words.last?.isWhitespace == true ? words : words + " ", on: mac.clipboard)
         // Putting aside what was on the clipboard can take long enough to switch apps.
         if let obstacle = obstacle(to: app) {
             offer.withdraw()

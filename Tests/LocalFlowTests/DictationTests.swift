@@ -1,3 +1,4 @@
+import AVFoundation
 import AppKit
 import XCTest
 @testable import LocalFlow
@@ -37,6 +38,27 @@ final class DictationTests: XCTestCase {
         await fulfillment(of: [secondStopped], timeout: 5)
     }
 
+    func testWhatIsHeardJustAfterTheReleaseIsKept() async throws {
+        let format = try CMAudioFormatDescription(audioStreamBasicDescription: .init(
+            mSampleRate: 16_000, mFormatID: kAudioFormatLinearPCM, mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 4, mFramesPerPacket: 1, mBytesPerFrame: 4, mChannelsPerFrame: 1, mBitsPerChannel: 32, mReserved: 0))
+        let data = try CMBlockBuffer(length: 4)
+        try withUnsafeBytes(of: Float(0.5)) { try data.replaceDataBytes(with: $0) }
+        let sound = try CMSampleBuffer(dataBuffer: data, formatDescription: format, numSamples: 1,
+                                       presentationTimeStamp: .zero, packetDescriptions: [])
+        let output = AVCaptureAudioDataOutput(), connection = AVCaptureConnection(inputPorts: [], output: output)
+
+        let mic = Microphone { _, _ in }, stopped = expectation(description: "Stopped")
+        // A session without an input opens no microphone.
+        Microphone.mainQueue.sync { mic.session = AVCaptureSession() }
+        mic.stop(after: 0.5) { audio in
+            XCTAssertEqual(audio.samples, [0.5])
+            stopped.fulfill()
+        }
+        Microphone.mainQueue.sync { mic.captureOutput(output, didOutput: sound, from: connection) }
+        await fulfillment(of: [stopped], timeout: 5)
+    }
+
     func testAClickOrAMutedMicrophoneIsNoSound() {
         let muted = [Float](repeating: 0.0001, count: 16_000)
         XCTAssertFalse(Microphone.Audio().hasSound)
@@ -64,6 +86,87 @@ final class DictationTests: XCTestCase {
         }
         await Task.yield()
         XCTAssertEqual(actions, [.toggle, .toggle])
+    }
+
+    @MainActor
+    func testAKeyThatDoesNothingElseStartsOnItsWayDown() async throws {
+        let listener = ShortcutListener(toggle: .dictation, hold: .rightOption)
+        var actions: [ShortcutGesture.Action] = []
+        listener.onAction = { actions.append($0) }
+
+        let key = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 176, keyDown: true))
+        let button = try XCTUnwrap(CGEvent(mouseEventSource: nil, mouseType: .otherMouseDown, mouseCursorPosition: .zero, mouseButton: .center))
+        button.setIntegerValueField(.mouseEventButtonNumber, value: 4)
+        let presses: [(Trigger, CGEvent, CGEventType, CGEventType)] = [
+            (.dictation, key, .keyDown, .keyUp), (.mouse5, button, .otherMouseDown, .otherMouseUp)
+        ]
+        for (trigger, event, down, up) in presses {
+            listener.toggle = trigger
+            actions = []
+            listener.canStart = { true }
+            _ = listener.receive(event, type: down)
+            await Task.yield()
+            XCTAssertEqual(actions, [.toggle])
+            _ = listener.receive(event, type: up)
+            await Task.yield()
+            XCTAssertEqual(actions, [.toggle], "Letting go changes nothing")
+
+            listener.canStart = { false }
+            _ = listener.receive(event, type: down)
+            await Task.yield()
+            XCTAssertEqual(actions, [.toggle], "While it records or can't start, only the release counts")
+            _ = listener.receive(event, type: up)
+            await Task.yield()
+            XCTAssertEqual(actions, [.toggle, .toggle])
+        }
+    }
+
+    @MainActor
+    func testAPressIsTimedByItsEventsHoweverLateTheyAreHandled() async throws {
+        let listener = ShortcutListener(toggle: .dictation, hold: .rightOption)
+        var actions: [ShortcutGesture.Action] = []
+        listener.onAction = { actions.append($0) }
+        listener.canStart = { true }
+        let key = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 176, keyDown: true))
+        let click = try XCTUnwrap(CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: .zero, mouseButton: .left))
+
+        key.timestamp = 5_000_000_000
+        _ = listener.receive(key, type: .keyDown)
+        _ = listener.receive(click, type: .leftMouseDown)
+        key.timestamp += 1_100_000_000
+        _ = listener.receive(key, type: .keyUp)
+        await Task.yield()
+        XCTAssertEqual(actions, [.toggle, .finish], "Letting go of a long press ends it")
+        XCTAssertEqual(listener.pressed.seconds, 5)
+    }
+
+    @MainActor
+    func testTwoTapsHandledTogetherStartAndEnd() async throws {
+        let listener = ShortcutListener(toggle: .dictation, hold: .rightOption)
+        var actions: [ShortcutGesture.Action] = []
+        listener.onAction = { actions.append($0) }
+        listener.canStart = { actions.isEmpty }
+        let key = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 176, keyDown: true))
+
+        for type: CGEventType in [.keyDown, .keyUp, .keyDown, .keyUp] { _ = listener.receive(key, type: type) }
+        await Task.yield()
+        XCTAssertEqual(actions, [.toggle, .toggle])
+    }
+
+    @MainActor
+    func testAnotherKeyTakesTheRecordingBack() async throws {
+        let listener = ShortcutListener(toggle: .dictation, hold: .rightOption)
+        var actions: [ShortcutGesture.Action] = []
+        listener.onAction = { actions.append($0) }
+        listener.canStart = { actions.isEmpty }
+        let key = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 176, keyDown: true))
+        let letter = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 8, keyDown: true))
+
+        _ = listener.receive(key, type: .keyDown)
+        XCTAssertFalse(listener.receive(letter, type: .keyDown), "The letter still reaches the app")
+        _ = listener.receive(key, type: .keyUp)
+        await Task.yield()
+        XCTAssertEqual(actions, [.toggle, .takeBack])
     }
 
     @MainActor
@@ -100,6 +203,7 @@ final class DictationTests: XCTestCase {
         key.flags = .maskShift
         let shift = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 56, keyDown: false))
         shift.flags = []
+        listener.canStart = { true }
 
         XCTAssertFalse(listener.receive(key, type: .keyDown))
         XCTAssertFalse(listener.receive(key, type: .keyUp))
@@ -119,6 +223,7 @@ final class DictationTests: XCTestCase {
         listener.onAction = { actions.append($0) }
         let fn = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 63, keyDown: true))
         let arrow = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 126, keyDown: true))
+        listener.canStart = { true }
         fn.flags = .maskSecondaryFn
         XCTAssertTrue(listener.receive(fn, type: .flagsChanged))
         XCTAssertFalse(listener.receive(arrow, type: .keyDown))

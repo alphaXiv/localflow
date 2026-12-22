@@ -29,6 +29,8 @@ struct SavedDictation: Codable, Sendable {
     private(set) var build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
     /// The raw `AVCaptureDevice.MicrophoneMode` of the first recording.
     let microphoneMode: Int?
+    /// Seconds from the key going down to the first sample that isn't zero. Nil if there was no key.
+    let soundAfter: Double?
     private(set) var recordings: [Recording]
     /// A second microphone that was on but gave nothing to keep.
     private(set) var missingRecording: MissingRecording?
@@ -53,6 +55,7 @@ struct SavedDictation: Codable, Sendable {
         self.at = at
         self.app = app
         microphoneMode = audio.mode
+        soundAfter = audio.soundAfter
         recordings = [Recording(audio: "audio/\(id).wav", microphone: audio.name, hostDurationSeconds: audio.seconds)]
         self.phrases = phrases
         self.wrote = wrote
@@ -213,38 +216,6 @@ struct SavedDictation: Codable, Sendable {
         defer { try? rows.close() }
         try rows.seekToEnd()
         try rows.write(contentsOf: encoder.encode(self) + [10])
-    }
-}
-
-/// How much has been saved. The file only grows, so each count starts where the last one ended.
-actor SavedTally {
-    struct Count { let words: Int, seconds: Double }
-
-    private struct Line: Decodable {
-        struct Phrase: Decodable { let samples: Int }
-        let id: UUID, after: String, phrases: [Phrase]
-    }
-
-    private var end: UInt64 = 0
-    private var rows: [UUID: (words: Int, samples: Int)] = [:]
-
-    func count(in folder: URL) -> Count? {
-        guard let file = try? FileHandle(forReadingFrom: folder.appending(path: "dictations.jsonl")), let size = try? file.seekToEnd() else {
-            (end, rows) = (0, [:])
-            return nil
-        }
-        defer { try? file.close() }
-        if size < end { (end, rows) = (0, [:]) }
-        try? file.seek(toOffset: end)
-        let added = (try? file.readToEnd()) ?? Data()
-        let whole = added.lastIndex(of: 10).map { added[...$0] } ?? Data()
-        end += UInt64(whole.count)
-        for line in whole.split(separator: 10) {
-            guard let row = try? JSONDecoder().decode(Line.self, from: line) else { continue }
-            rows[row.id] = (row.after.split(whereSeparator: \.isWhitespace).count, row.phrases.reduce(0) { $0 + $1.samples })
-        }
-        return Count(words: rows.values.reduce(0) { $0 + $1.words },
-                     seconds: Double(rows.values.reduce(0) { $0 + $1.samples }) / Double(sampleRate))
     }
 }
 

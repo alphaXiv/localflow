@@ -2,8 +2,14 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from recognize import doubts
+import mlx.core as mx
+import numpy as np
+from mlx_whisper.tokenizer import get_tokenizer
+from mlx_whisper.whisper import ModelDimensions, Whisper
+
+from recognize import _turbo_transcript, doubts
 
 
 class DoubtTests(unittest.TestCase):
@@ -46,6 +52,20 @@ class DoubtTests(unittest.TestCase):
         text = "I don't want 25 of them."
         heard = "I do want twenty six of them."
         self.assertEqual(self.check(text, [(text, -0.2)], heard), [("don't want 25", [("do want twenty six", ["whisper"], None)])])
+
+
+class TranscriptTests(unittest.TestCase):
+    def test_whisper_can_write_nothing(self):
+        mx.set_default_device(mx.cpu)
+        whisper = Whisper(ModelDimensions(n_mels=128, n_audio_ctx=1500, n_audio_state=4, n_audio_head=1, n_audio_layer=1,
+                                          n_vocab=51866, n_text_ctx=448, n_text_state=4, n_text_head=1, n_text_layer=1))
+        # Only the end of the text is ever likely.
+        likely = np.zeros((51866, 4), dtype=np.float32)
+        likely[get_tokenizer(True).eot] = 1
+        whisper.decoder.token_embedding.weight = mx.array(likely)
+        whisper.decoder.ln.bias = mx.ones(4)
+        with patch("recognize._give_way"):
+            self.assertEqual(_turbo_transcript(whisper, np.zeros(16000, dtype=np.float32)), "")
 
 
 class RequestTests(unittest.TestCase):

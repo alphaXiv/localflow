@@ -170,12 +170,12 @@ final class OnScreenTests: XCTestCase {
             let held = round.isMultiple(of: 5)
             if held { try holdReturn(over: app) } else { try press(kVK_Return, over: app) }
             let start = Date()
-            let landed = wait { text() == before + "-" + words + "e" }
+            let landed = wait { text() == before + "-" + words + "e " }
             if landed { delays.append(Date().timeIntervalSince(start)) }
             check(held ? "Return held for 600 ms pastes once and adds no line" : "Return pastes the edited words", landed, round: round)
             check("The box sees that they landed", wait { box.isPasted } && !box.isOpen, round: round)
             try press(kVK_ANSI_Period, ".", over: app)
-            check("The app has the keyboard back", wait { text() == before + "-" + words + "e." }, round: round)
+            check("The app has the keyboard back", wait { text() == before + "-" + words + "e ." }, round: round)
             check("The clipboard comes back", wait(4) { clipboard.string(forType: .string) == marker }, round: round)
         }
         if let slowest = delays.max() {
